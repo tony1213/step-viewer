@@ -15,6 +15,7 @@ self.onmessage = async (ev: MessageEvent<MeshJob>) => {
   try {
     occt ??= occtimportjs({ locateFile: () => wasmUrl });
     const meshes = meshPartFile(await occt, file, params);
+    if (!meshes.length) occt = null; // probably a full heap, which never shrinks again
     for (const m of meshes) {
       for (const a of [m.position, m.normal, m.index, m.faceRanges, m.faceColors, m.edges]) if (a) transfer.add(a.buffer as ArrayBuffer);
     }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { importSplit, invert, multiply, planSplit, transformPoint, writePartFile, type Mat, type StepReader } from '../src/core/step-split';
+import { importSplit, inProcessMesher, invert, multiply, planSplit, transformPoint, writePartFile, type Mat, type StepReader } from '../src/core/step-split';
 import { entityParts, entityRefs, parseStepStructure } from '../src/core/step-structure';
 import type { OcctResult } from '../src/core/types';
 
@@ -175,7 +175,7 @@ describe('planSplit', () => {
     };
     const { result } = await importSplit(structure, plan, { concurrency: 2, mesh: async (_s, file, params) => (await import('../src/core/step-split')).meshPartFile(reader, file, params) });
     expect(calls).toBe(2);
-    expect(result.stats.split).toMatchObject({ parts: 2, failed: [], unplaced: 0 });
+    expect(result.stats.split).toMatchObject({ parts: 2, failed: [], incomplete: [], unplaced: 0 });
     expect(result.root.name).toBe('TOP');
     expect(result.root.children.map((c) => c.name)).toEqual(['SUB', 'PLATE']);
     const sub = result.root.children[0];
@@ -189,5 +189,55 @@ describe('planSplit', () => {
   it('inverts placements exactly', () => {
     const m = plan.roots[0].children[0].children[0].matrix;
     near(multiply(m, invert(m)), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
+  });
+});
+
+describe('a part OpenCascade cannot mesh in one go', () => {
+  const f = new StepFile();
+  const prod = f.product('BOARD', f.mm);
+  const shell = (name: string, x: number) =>
+    f.add(`OPEN_SHELL ( '${name}', ( #${f.add(`VERTEX_POINT ( 'NONE', #${f.add(`CARTESIAN_POINT ( 'NONE', ( ${x}.0, 5.0, 0.0 ) )`)} )`)} ) )`);
+  const model = f.add(`SHELL_BASED_SURFACE_MODEL ( 'NONE', ( #${shell('S1', 1)}, #${shell('S2', 2)}, #${shell('BAD', 3)} ) )`);
+  const solid = f.add(`MANIFOLD_SOLID_BREP ( 'SOLID', #${shell('S4', 4)} )`);
+  // a construction line anchored far away
+  const far = f.add(`LINE ( 'NONE', #${f.add(`CARTESIAN_POINT ( 'NONE', ( 499000.0, 0.0, 0.0 ) )`)}, #1 )`);
+  const rep = f.add(`MANIFOLD_SURFACE_SHAPE_REPRESENTATION ( '', ( #${model}, #${solid}, #${far}, #${prod.origin} ), #${f.mm} )`);
+  f.add(`SHAPE_REPRESENTATION_RELATIONSHIP ( 'NONE', 'NONE', #${prod.sr}, #${rep} )`);
+  const structure = parseStepStructure(f.bytes());
+  const plan = planSplit(structure);
+  const part = plan.parts[0];
+
+  it('leaves the anchors of infinite lines out of the bounds', () => {
+    expect([...part.box!]).toEqual([0, 0, 0, 4, 5, 0]);
+  });
+
+  it('cuts out single bodies', () => {
+    const bodies = plan.bodies(part);
+    expect(bodies.map((b) => b.item)).toContain(solid);
+    const text = (keep: typeof bodies) => new TextDecoder().decode(writePartFile(structure.index, plan.slice(part, bodies, keep)));
+    const first = text(bodies.slice(0, 1));
+    expect(first).toContain("'S1'");
+    for (const s of ["'S2'", "'BAD'", "'SOLID'"]) expect(first).not.toContain(s);
+    const only = text(bodies.filter((b) => b.item === solid));
+    expect(only).toContain("'SOLID'");
+    expect(only).not.toContain('SHELL_BASED_SURFACE_MODEL');
+    expect(parseStepStructure(new TextEncoder().encode(only)).defs.get(prod.pd)).toMatchObject({ solids: 1, shells: 0 });
+  });
+
+  it('is meshed in halves until only the bad body is missing', async () => {
+    const reader: StepReader = {
+      ReadStepFile: (bytes): OcctResult => {
+        const text = new TextDecoder().decode(bytes);
+        const names = text.includes("'BAD'") ? [] : ['S1', 'S2', 'S4'].filter((s) => text.includes(`'${s}'`));
+        return {
+          success: true,
+          root: { name: '', meshes: [], children: [] },
+          meshes: names.map((name) => ({ name, attributes: { position: { array: [0, 0, 0, 10, 0, 0, 0, 5, 0] } }, index: { array: [0, 1, 2] }, brep_faces: [{ first: 0, last: 0, color: null }] })),
+        };
+      },
+    };
+    const { result } = await importSplit(structure, plan, inProcessMesher(async () => reader));
+    expect(result.meshes.map((m) => m.name).sort()).toEqual(['S1', 'S2', 'S4']);
+    expect(result.stats.split).toMatchObject({ failed: [], incomplete: ['BOARD'] });
   });
 });

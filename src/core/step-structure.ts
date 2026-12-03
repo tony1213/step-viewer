@@ -265,20 +265,43 @@ interface Entity {
   args: StepValue[];
 }
 
-function bytesToLatin1(bytes: Uint8Array): string {
-  const parts: string[] = [];
+/** Bytes start..end as a latin1 string (one char per byte). */
+export function latin1(bytes: Uint8Array, start: number, end: number): string {
   const CHUNK = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK) as unknown as number[]));
+  if (end - start <= CHUNK) return String.fromCharCode.apply(null, bytes.subarray(start, end) as unknown as number[]);
+  const parts: string[] = [];
+  for (let i = start; i < end; i += CHUNK) {
+    parts.push(String.fromCharCode.apply(null, bytes.subarray(i, Math.min(end, i + CHUNK)) as unknown as number[]));
   }
   return parts.join('');
 }
 
-/** Where every entity instance of the DATA section is: statement k is `text.slice(starts[k], ends[k])` (without `;`). */
+/** Offset of the closing star-slash at or after `from`, or -1. */
+function commentEnd(bytes: Uint8Array, from: number): number {
+  for (let i = bytes.indexOf(42, from); i >= 0; i = bytes.indexOf(42, i + 1)) if (bytes[i + 1] === 47) return i;
+  return -1;
+}
+
+/** The `DATA;` keyword is looked for in this much of the file. */
+const HEADER_MAX = 64 * 1024 * 1024;
+
+/** Offset after `DATA;`. */
+function findDataSection(bytes: Uint8Array): number {
+  for (let n = 64 * 1024; ; n *= 4) {
+    const end = Math.min(n, bytes.length, HEADER_MAX);
+    const m = /(?:^|[\r\n;])\s*DATA\s*;/.exec(latin1(bytes, 0, end));
+    if (m) return m.index + m[0].length;
+    if (end < n) throw new Error('不是有效的 STEP 文件（缺少 DATA 段）');
+  }
+}
+
+/**
+ * Where every entity instance of the DATA section is: statement k is bytes starts[k]..ends[k] (without `;`).
+ * The file is never turned into one string: V8 strings end at about 537 million characters, and STEP files
+ * can be larger. Only single statements are decoded.
+ */
 export interface StepIndex {
   bytes: Uint8Array;
-  /** latin1 view of the file: one char per byte, so offsets are byte offsets */
-  text: string;
   /** the file up to and including `DATA;` */
   header: string;
   count: number;
@@ -309,10 +332,7 @@ const growUint16 = (a: Uint16Array, n: number) => {
 };
 
 export function indexEntities(bytes: Uint8Array): StepIndex {
-  const text = bytesToLatin1(bytes);
-  const data = /(?:^|[\r\n;])\s*DATA\s*;/.exec(text);
-  if (!data) throw new Error('不是有效的 STEP 文件（缺少 DATA 段）');
-  const dataEnd = data.index + data[0].length;
+  const dataEnd = findDataSection(bytes);
   let cap = 4096;
   let ids = new Int32Array(cap);
   let starts = new Uint32Array(cap);
@@ -324,8 +344,8 @@ export function indexEntities(bytes: Uint8Array): StepIndex {
   let maxId = 0;
   let stmtStart = dataEnd;
   let inString = false;
-  for (let i = dataEnd; i < text.length; i++) {
-    const c = text.charCodeAt(i);
+  for (let i = dataEnd; i < bytes.length; i++) {
+    const c = bytes[i];
     if (inString) {
       if (c === 39) inString = false; // '' is handled as close+open
       continue;
@@ -334,9 +354,9 @@ export function indexEntities(bytes: Uint8Array): StepIndex {
       inString = true;
       continue;
     }
-    if (c === 47 && text.charCodeAt(i + 1) === 42) {
+    if (c === 47 && bytes[i + 1] === 42) {
       // /* comment */
-      const end = text.indexOf('*/', i + 2);
+      const end = commentEnd(bytes, i + 2);
       if (end < 0) break;
       i = end + 1;
       continue;
@@ -346,34 +366,34 @@ export function indexEntities(bytes: Uint8Array): StepIndex {
     stmtStart = i + 1;
     for (;;) {
       // whitespace and comments in front of the statement
-      while (s < i && text.charCodeAt(s) <= 32) s++;
-      if (text.charCodeAt(s) !== 47 || text.charCodeAt(s + 1) !== 42) break;
-      const end = text.indexOf('*/', s + 2);
+      while (s < i && bytes[s] <= 32) s++;
+      if (bytes[s] !== 47 || bytes[s + 1] !== 42) break;
+      const end = commentEnd(bytes, s + 2);
       s = end < 0 || end > i ? i : end + 2;
     }
-    if (text.charCodeAt(s) !== 35) {
+    if (bytes[s] !== 35) {
       // not "#id = ..."
-      if (text.startsWith('ENDSEC', s)) break;
+      if (latin1(bytes, s, s + 6) === 'ENDSEC') break;
       continue;
     }
     let j = s + 1;
     let id = 0;
     for (; j < i; j++) {
-      const d = text.charCodeAt(j) - 48;
+      const d = bytes[j] - 48;
       if (d < 0 || d > 9) break;
       id = id * 10 + d;
     }
     if (j === s + 1) continue;
-    while (j < i && text.charCodeAt(j) <= 32) j++;
-    if (text.charCodeAt(j) !== 61) continue; // =
+    while (j < i && bytes[j] <= 32) j++;
+    if (bytes[j] !== 61) continue; // =
     j++;
-    while (j < i && text.charCodeAt(j) <= 32) j++;
+    while (j < i && bytes[j] <= 32) j++;
     let t = j;
     for (; t < i; t++) {
-      const ch = text.charCodeAt(t);
+      const ch = bytes[t];
       if (!((ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch === 95)) break;
     }
-    const type = text.slice(j, t);
+    const type = latin1(bytes, j, t);
     let code = typeCodes.get(type);
     if (code === undefined) {
       code = typeNames.length;
@@ -408,8 +428,7 @@ export function indexEntities(bytes: Uint8Array): StepIndex {
   }
   return {
     bytes,
-    text,
-    header: text.slice(0, dataEnd),
+    header: latin1(bytes, 0, dataEnd),
     count,
     ids,
     starts: starts.subarray(0, count),
@@ -424,20 +443,17 @@ export const typeName = (ix: StepIndex, k: number): string => ix.typeNames[ix.ty
 
 /** Parameters of a simple entity instance. */
 export function entityArgs(ix: StepIndex, k: number): StepValue[] {
-  let i = ix.starts[k];
-  while (ix.text.charCodeAt(i) !== 40) i++; // the "(" after the type name
-  return parseListAt(ix.text, i).list;
+  const t = latin1(ix.bytes, ix.starts[k], ix.ends[k]);
+  return parseListAt(t, t.indexOf('(')).list; // the "(" after the type name
 }
 
 /** A simple or complex entity instance as partial entity type -> parameters. */
 export function entityParts(ix: StepIndex, k: number): Map<string, StepValue[]> {
   const type = typeName(ix, k);
   if (type) return new Map([[type, entityArgs(ix, k)]]);
-  const t = ix.text;
-  const end = ix.ends[k];
-  let i = ix.starts[k];
-  while (t.charCodeAt(i) !== 40) i++; // "=(" of the complex instance
-  i++;
+  const t = latin1(ix.bytes, ix.starts[k], ix.ends[k]);
+  const end = t.length;
+  let i = t.indexOf('(') + 1; // "=(" of the complex instance
   const parts = new Map<string, StepValue[]>();
   for (;;) {
     while (i < end && t.charCodeAt(i) <= 32) i++;
@@ -456,13 +472,13 @@ export function entityParts(ix: StepIndex, k: number): Map<string, StepValue[]> 
 
 /** Appends the ids referenced by entity k (every #n outside string literals). */
 export function entityRefs(ix: StepIndex, k: number, out: number[]): void {
-  const t = ix.text;
+  const t = ix.bytes;
   const end = ix.ends[k];
   let i = ix.starts[k] + 1;
-  while (i < end && t.charCodeAt(i) !== 61) i++; // skip "#id ="
+  while (i < end && t[i] !== 61) i++; // skip "#id ="
   let inString = false;
   for (; i < end; i++) {
-    const c = t.charCodeAt(i);
+    const c = t[i];
     if (inString) {
       if (c === 39) inString = false;
       continue;
@@ -475,7 +491,7 @@ export function entityRefs(ix: StepIndex, k: number, out: number[]): void {
     let id = 0;
     let j = i + 1;
     for (; j < end; j++) {
-      const d = t.charCodeAt(j) - 48;
+      const d = t[j] - 48;
       if (d < 0 || d > 9) break;
       id = id * 10 + d;
     }

@@ -100,9 +100,12 @@ OpenCascade's WASM heap is capped at 2 GB, and it needs roughly 35 MB of heap pe
   - `planSplit` cuts each part into a standalone STEP file (`writePartFile`): the entity closure of its shape representations, plus their styled items.
   - `importSplit` meshes each unique part once through a `Mesher`: up to 4 nested `mesh.worker`s. `inProcessMesher` is used instead in Node tests, and in the browser when fewer than 2 helpers fit (CPU cores, `deviceMemory`) or there is only one part.
   - Parts are meshed with an absolute deflection derived from the whole assembly's bounding box (`SplitPlan.deflection`), so they match a whole-file read. A per-part `bounding_box_ratio` would mesh small parts far more finely.
+  - A part over 20 MB (`PIECE_MAX`) is meshed as several groups of its solids / shells (`SplitPlan.bodies` / `slice`). A part or group that yields no mesh is retried in halves, because one bad body makes OpenCascade mesh nothing. Parts that still lack bodies are listed in `stats.split.incomplete`.
+  - Points that only anchor a `LINE` are left out of the part bounds; they can lie hundreds of metres away and would ruin the deflection.
   - Each occurrence is then placed via NAUO → CDSR → representation relationship → `ITEM_DEFINED_TRANSFORMATION`, with unit conversion such as inches to mm.
 - **Files up to 60 MB (`WHOLE_MAX`)** are read whole instead if any occurrence's placement cannot be read, unless `?split=1` forced the split.
 - **A whole-file read that yields 0 triangles** is retried part by part, unless `?split=0`.
+- **Never turn a whole STEP file into one string:** V8 strings end at about 537 million characters, and files can be larger. `StepIndex` holds bytes; `latin1` decodes single statements.
 - **SolidWorks convention:** it writes the assembly as `rep_1` of the placing relationship. The transform's direction is therefore decided by which representation belongs to the child.
 
 ### Tests

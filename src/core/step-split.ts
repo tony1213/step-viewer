@@ -7,6 +7,8 @@
  * self-contained STEP file, OpenCascade meshes the parts one after another, and the meshes are placed
  * with the assembly transformations read here (NAUO → CDSR → item-defined transformation).
  * Parts used many times (screws, …) are meshed once.
+ * A part that is too big by itself (PIECE_MAX), or that OpenCascade cannot mesh in one go, is cut further
+ * into groups of its solids / shells.
  */
 import { MESH_PARAMS } from './mesh-params';
 import { convertMesh, type PipelineOutput } from './pipeline';
@@ -15,6 +17,7 @@ import {
   entityArgs,
   entityParts,
   entityRefs,
+  latin1,
   list,
   prune,
   ref,
@@ -256,21 +259,37 @@ function occurrenceTransform(ix: StepIndex, units: Units, relId: number, childRe
 // Cutting a part out of the file
 // ---------------------------------------------------------------------------
 
-export interface SplitPart {
-  /** PRODUCT_DEFINITION id */
-  def: number;
-  name: string;
+export interface PartFile {
   /** entities (positions in the index) that make up the part file, in file order */
   entities: Uint32Array;
-  /** statements replaced in the part file (presentation lists trimmed to this part) */
+  /** statements replaced in the part file (presentation and item lists trimmed to this part) */
   rewrites: Map<number, string>;
   /** approximate size of the part file in bytes */
   size: number;
+}
+
+export interface SplitPart extends PartFile {
+  /** PRODUCT_DEFINITION id */
+  def: number;
+  name: string;
   /** bounds of the part's points in its own coordinates, mm: [minX, minY, minZ, maxX, maxY, maxZ] */
   box: Float64Array | null;
   /** number of occurrences in the assembly */
   uses: number;
 }
+
+/** A solid or shell of a part: entry `item` in the item list of the statement at position `owner`. */
+export interface Body {
+  owner: number;
+  item: number;
+  /** position of the representation listing `owner`, when that is a surface model */
+  rep: number;
+  /** approximate size in the file in bytes */
+  size: number;
+}
+
+/** Parts above this many bytes are meshed in several pieces (about 35 MB of heap per MB of STEP). */
+const PIECE_MAX = 20 * 1024 * 1024;
 
 function pushTo<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   const arr = map.get(key);
@@ -280,22 +299,22 @@ function pushTo<K, V>(map: Map<K, V[]>, key: K, value: V): void {
 
 /** Fast x, y, z of CARTESIAN_POINT ( 'name', ( x, y, z ) ). */
 function pointCoords(ix: StepIndex, k: number, out: number[]): boolean {
-  const t = ix.text;
+  const t = ix.bytes;
   const end = ix.ends[k];
-  let i = t.indexOf('(', ix.starts[k]) + 1;
-  while (i < end && t.charCodeAt(i) !== 39 && t.charCodeAt(i) !== 40) i++;
-  if (t.charCodeAt(i) === 39) {
+  let i = t.indexOf(40, ix.starts[k]) + 1;
+  while (i < end && t[i] !== 39 && t[i] !== 40) i++;
+  if (t[i] === 39) {
     // skip the name
     for (i++; i < end; i++) {
-      if (t.charCodeAt(i) !== 39) continue;
-      if (t.charCodeAt(i + 1) === 39) i++;
+      if (t[i] !== 39) continue;
+      if (t[i + 1] === 39) i++;
       else break;
     }
   }
-  const open = t.indexOf('(', i);
-  const close = open < 0 ? -1 : t.indexOf(')', open);
+  const open = t.indexOf(40, i);
+  const close = open < 0 ? -1 : t.indexOf(41, open);
   if (open < 0 || close < 0 || close > end) return false;
-  const v = t.slice(open + 1, close).split(',');
+  const v = latin1(t, open + 1, close).split(',');
   for (let c = 0; c < 3; c++) out[c] = c < v.length ? parseFloat(v[c]) : 0;
   return Number.isFinite(out[0]) && Number.isFinite(out[1]) && Number.isFinite(out[2]);
 }
@@ -310,6 +329,8 @@ class PartCutter {
   /** STYLED_ITEM -> presentation representations listing it */
   private readonly listedIn = new Map<number, number[]>();
   private readonly pointType: number;
+  /** points that only anchor an infinite LINE: they may lie hundreds of metres away from the part */
+  private readonly anchor: Uint8Array;
 
   constructor(structure: StepStructure, units: Units) {
     this.structure = structure;
@@ -318,6 +339,18 @@ class PartCutter {
     this.visited = new Uint8Array(ix.count);
     const code = (t: string) => ix.typeNames.indexOf(t);
     this.pointType = code('CARTESIAN_POINT');
+    this.anchor = new Uint8Array(ix.count);
+    const refs: number[] = [];
+    for (const [type, mark] of [['LINE', 1], ['VERTEX_POINT', 0]] as const) {
+      const c = code(type);
+      for (let k = 0; c >= 0 && k < ix.count; k++) {
+        if (ix.typeOf[k] !== c) continue;
+        refs.length = 0;
+        entityRefs(ix, k, refs); // LINE ( name, point, vector ), VERTEX_POINT ( name, point )
+        const p = refs.length ? ix.find(refs[0]) : -1;
+        if (p >= 0) this.anchor[p] = mark;
+      }
+    }
     const styled = code('STYLED_ITEM');
     const presentations = new Set([code('MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION'), code('DRAUGHTING_MODEL')]);
     presentations.delete(-1);
@@ -337,7 +370,106 @@ class PartCutter {
   }
 
   cut(def: StepProductDef): SplitPart {
+    const { ix } = this;
+    const file = this.cutFile(def);
+    const box = Float64Array.of(Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity);
+    const p = [0, 0, 0];
+    for (const k of file.entities) {
+      if (ix.typeOf[k] !== this.pointType || this.anchor[k] || !pointCoords(ix, k, p)) continue;
+      for (let c = 0; c < 3; c++) {
+        if (p[c] < box[c]) box[c] = p[c];
+        if (p[c] > box[c + 3]) box[c + 3] = p[c];
+      }
+    }
+    const mm = this.units.ofRepresentation(def.reps[0] ?? null);
+    for (let c = 0; c < 6; c++) box[c] *= mm;
+    return { ...file, def: def.id, name: displayName(def), box: box[0] <= box[3] ? box : null, uses: 0 };
+  }
+
+  /** The solids and shells of a part: every item of its representations that is not a placement. */
+  bodies(def: StepProductDef): Body[] {
     const { ix, visited, structure } = this;
+    const out: Body[] = [];
+    const reps = [...def.reps];
+    const seen = new Set<number>();
+    for (let r = 0; r < reps.length; r++) {
+      const k = ix.find(reps[r]);
+      if (k < 0 || seen.has(k)) continue;
+      seen.add(k);
+      for (const link of structure.repLinks.get(reps[r]) ?? []) {
+        const other = ix.find(link.other);
+        if (other >= 0 && typeName(ix, other) !== 'SHAPE_REPRESENTATION') reps.push(link.other);
+      }
+      if (!typeName(ix, k)) return []; // the item list of a complex instance cannot be trimmed
+      for (const v of list(entityArgs(ix, k)[1])) {
+        const item = ref(v);
+        const ik = item === null ? -1 : ix.find(item);
+        if (item === null || ik < 0 || typeName(ix, ik) === 'AXIS2_PLACEMENT_3D') continue;
+        const shells = typeName(ix, ik) === 'SHELL_BASED_SURFACE_MODEL' ? list(entityArgs(ix, ik)[1]).map(ref) : [];
+        if (shells.length > 1 && !seen.has(ik)) {
+          seen.add(ik);
+          for (const shell of shells) if (shell !== null) out.push({ owner: ik, item: shell, rep: k, size: 0 });
+        } else if (!seen.has(ik)) {
+          out.push({ owner: k, item, rep: k, size: 0 });
+        }
+      }
+    }
+    // what several bodies share is counted for the first one only
+    const touched: number[] = [];
+    const refs: number[] = [];
+    for (const body of out) {
+      refs.push(body.item);
+      while (refs.length) {
+        const k = ix.find(refs.pop()!);
+        if (k < 0 || visited[k]) continue;
+        visited[k] = 1;
+        touched.push(k);
+        body.size += ix.ends[k] - ix.starts[k] + 2;
+        entityRefs(ix, k, refs);
+      }
+    }
+    for (const k of touched) visited[k] = 0;
+    return out;
+  }
+
+  /** The statements of `owner`s with only the given bodies left in their item lists. */
+  private trimmed(all: Body[], keep: Body[]): Map<number, { text: string; refs: number[] }> {
+    const { ix } = this;
+    const kept = new Set(keep.map((b) => `${b.owner}/${b.item}`));
+    const dropped = new Map<number, Set<number>>();
+    for (const b of all) {
+      let set = dropped.get(b.owner);
+      if (!set) dropped.set(b.owner, (set = new Set()));
+      if (!kept.has(`${b.owner}/${b.item}`)) set.add(b.item);
+    }
+    // a surface model without any shells left goes too
+    const isModel = (k: number) => typeName(ix, k) === 'SHELL_BASED_SURFACE_MODEL';
+    const emptyModels = new Set<number>();
+    for (const [k, gone] of dropped) {
+      if (isModel(k) && list(entityArgs(ix, k)[1]).every((v) => gone.has(ref(v) ?? -1))) emptyModels.add(ix.ids[k]);
+    }
+    const out = new Map<number, { text: string; refs: number[] }>();
+    const reps = new Set(all.map((b) => b.rep));
+    const models = [...dropped.keys()].filter((k) => isModel(k) && !emptyModels.has(ix.ids[k]));
+    for (const k of [...reps, ...models]) {
+      const gone = dropped.get(k);
+      const args = entityArgs(ix, k); // ( name, items [, context] )
+      const refs = list(args[1]).map(ref).filter((r): r is number => r !== null && !gone?.has(r) && !emptyModels.has(r));
+      let text = `#${ix.ids[k]} = ${typeName(ix, k)} ( '', ( ${refs.map((r) => `#${r}`).join(', ')} )`;
+      if (args.length > 2) {
+        const ctx = ref(args[2]);
+        text += `, ${ctx === null ? '$' : `#${ctx}`}`;
+        if (ctx !== null) refs.push(ctx);
+      }
+      out.set(k, { text: `${text} )`, refs });
+    }
+    return out;
+  }
+
+  /** The part's file, or only the given ones of its bodies. */
+  cutFile(def: StepProductDef, all: Body[] = [], keep: Body[] = all): PartFile {
+    const { ix, visited, structure } = this;
+    const trimmed = keep.length < all.length ? this.trimmed(all, keep) : null;
     const touched: number[] = [];
     const stack: number[] = [];
     const refs: number[] = [];
@@ -352,7 +484,9 @@ class PartCutter {
       while (stack.length) {
         const k = stack.pop()!;
         refs.length = 0;
-        entityRefs(ix, k, refs);
+        const trim = trimmed?.get(k);
+        if (trim) refs.push(...trim.refs);
+        else entityRefs(ix, k, refs);
         for (const r of refs) visit(r);
         // shape representation <-> geometry representation links are not referenced by anything
         for (const link of structure.repLinks.get(ix.ids[k]) ?? []) {
@@ -378,6 +512,7 @@ class PartCutter {
     const presented = new Map<number, number[]>();
     for (const s of styled) for (const p of this.listedIn.get(s) ?? []) pushTo(presented, p, s);
     const rewrites = new Map<number, string>();
+    for (const [k, t] of trimmed ?? []) if (visited[k]) rewrites.set(k, t.text);
     for (const [p, items] of presented) {
       const pk = ix.find(p);
       if (pk < 0 || visited[pk]) continue;
@@ -392,21 +527,11 @@ class PartCutter {
     touched.sort((a, b) => a - b);
     const entities = Uint32Array.from(touched);
     let size = ix.header.length + 32;
-    const box = Float64Array.of(Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity);
-    const p = [0, 0, 0];
     for (const k of entities) {
       visited[k] = 0;
       size += (rewrites.get(k)?.length ?? ix.ends[k] - ix.starts[k]) + 2;
-      if (ix.typeOf[k] === this.pointType && pointCoords(ix, k, p)) {
-        for (let c = 0; c < 3; c++) {
-          if (p[c] < box[c]) box[c] = p[c];
-          if (p[c] > box[c + 3]) box[c + 3] = p[c];
-        }
-      }
     }
-    const mm = this.units.ofRepresentation(def.reps[0] ?? null);
-    for (let c = 0; c < 6; c++) box[c] *= mm;
-    return { def: def.id, name: displayName(def), entities, rewrites, size, box: box[0] <= box[3] ? box : null, uses: 0 };
+    return { entities, rewrites, size };
   }
 }
 
@@ -415,8 +540,8 @@ function writeLatin1(out: Uint8Array, at: number, s: string): number {
   return at;
 }
 
-/** A self-contained STEP file holding one part (original entity text, original ids). */
-export function writePartFile(ix: StepIndex, part: SplitPart): Uint8Array {
+/** A self-contained STEP file holding one part or piece (original entity text, original ids). */
+export function writePartFile(ix: StepIndex, part: PartFile): Uint8Array {
   const tail = 'ENDSEC;\nEND-ISO-10303-21;\n';
   let total = ix.header.length + 1 + tail.length;
   for (const k of part.entities) total += (part.rewrites.get(k)?.length ?? ix.ends[k] - ix.starts[k]) + 2;
@@ -457,6 +582,10 @@ export interface SplitPlan {
   unplaced: number;
   /** absolute meshing tolerance (mm) matching the whole-file import; 0 = unknown */
   deflection: number;
+  /** the solids and shells of a part */
+  bodies(part: SplitPart): Body[];
+  /** the file with only some bodies (`keep`, out of `all`) of a part */
+  slice(part: SplitPart, all: Body[], keep: Body[]): PartFile;
 }
 
 export function planSplit(structure: StepStructure): SplitPlan {
@@ -514,7 +643,16 @@ export function planSplit(structure: StepStructure): SplitPlan {
   roots.forEach(grow);
   const size = (box[3] - box[0] + box[4] - box[1] + box[5] - box[2]) / 3;
   const deflection = Number.isFinite(size) && size > 0 ? size * MESH_PARAMS.linearDeflection : 0;
-  return { parts, partOf, roots, instances, unplaced, deflection };
+  return {
+    parts,
+    partOf,
+    roots,
+    instances,
+    unplaced,
+    deflection,
+    bodies: (part) => cutter.bodies(structure.defs.get(part.def)!),
+    slice: (part, all, keep) => cutter.cutFile(structure.defs.get(part.def)!, all, keep),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -547,7 +685,9 @@ export function inProcessMesher(createReader: () => Promise<StepReader>, reader?
     async mesh(_slot, file, params) {
       current ??= createReader();
       try {
-        return meshPartFile(await current, file, params);
+        const meshes = meshPartFile(await current, file, params);
+        if (!meshes.length) current = null; // probably a full heap
+        return meshes;
       } catch (e) {
         current = null; // the WASM instance is unusable after an abort (e.g. out of memory)
         throw e;
@@ -619,32 +759,86 @@ export async function importSplit(structure: StepStructure, plan: SplitPlan, mes
     plan.deflection > 0
       ? { linearUnit: 'millimeter', linearDeflectionType: 'absolute_value', linearDeflection: plan.deflection, angularDeflection: MESH_PARAMS.angularDeflection }
       : { ...MESH_PARAMS };
-  const partMeshes: MeshData[][] = plan.parts.map(() => []);
   const failedParts = new Set<number>();
+  const incompleteParts = new Set<number>();
   const totalSize = plan.parts.reduce((s, p) => s + p.size, 0) || 1;
-  // the biggest parts take longest: start them first so the workers finish together
-  const queue = plan.parts.map((_, i) => i).sort((a, b) => plan.parts[b].size - plan.parts[a].size);
+  // parts too big for one OpenCascade run are meshed as several groups of bodies
+  const allBodies = new Map<number, Body[]>();
+  const bodiesOf = (i: number): Body[] => {
+    let bodies = allBodies.get(i);
+    if (!bodies) allBodies.set(i, (bodies = plan.bodies(plan.parts[i])));
+    return bodies;
+  };
+  interface Job {
+    part: number;
+    /** position among the part's pieces */
+    piece: number;
+    /** null = the whole part */
+    keep: Body[] | null;
+    size: number;
+  }
+  const queue: Job[] = [];
+  const pieces = plan.parts.map((part, i): MeshData[][] => {
+    const groups: Job[] = [];
+    if (part.size > PIECE_MAX) {
+      for (const body of bodiesOf(i)) {
+        const g = groups[groups.length - 1];
+        if (g && g.size + body.size <= PIECE_MAX) {
+          g.keep!.push(body);
+          g.size += body.size;
+        } else {
+          groups.push({ part: i, piece: groups.length, keep: [body], size: body.size });
+        }
+      }
+    }
+    if (groups.length < 2) groups.splice(0, groups.length, { part: i, piece: 0, keep: null, size: part.size });
+    queue.push(...groups);
+    return groups.map(() => []);
+  });
+  const pending = pieces.map((p) => p.length);
+  // the biggest pieces take longest: start them first so the workers finish together
+  queue.sort((a, b) => b.size - a.size);
   let next = 0;
   let done = 0;
   let doneSize = 0;
   const t0 = performance.now();
+  /** OpenCascade meshes all bodies of a file or none (one bad body, a full heap): on failure try halves. */
+  const meshBodies = async (slot: number, i: number, keep: Body[] | null): Promise<MeshData[]> => {
+    const part = plan.parts[i];
+    try {
+      const file = keep ? plan.slice(part, bodiesOf(i), keep) : part;
+      const meshes = await mesher.mesh(slot, writePartFile(ix, file), params);
+      if (meshes.length) return meshes;
+    } catch (e) {
+      console.warn(`零件「${part.name}」解析失败`, e);
+    }
+    const bodies = keep ?? bodiesOf(i);
+    if (bodies.length < 2) {
+      incompleteParts.add(i);
+      return [];
+    }
+    const half = bodies.length >> 1;
+    const first = await meshBodies(slot, i, bodies.slice(0, half));
+    return first.concat(await meshBodies(slot, i, bodies.slice(half)));
+  };
   const run = async (slot: number) => {
     while (next < queue.length) {
-      const i = queue[next++];
-      const part = plan.parts[i];
-      try {
-        partMeshes[i] = await mesher.mesh(slot, writePartFile(ix, part), params);
-      } catch (e) {
-        console.warn(`零件「${part.name}」解析失败`, e);
+      const { part: i, piece, keep, size } = queue[next++];
+      pieces[i][piece] = await meshBodies(slot, i, keep);
+      if (--pending[i] === 0) {
+        done++;
+        if (pieces[i].every((p) => !p.length)) failedParts.add(i);
       }
-      if (!partMeshes[i].length) failedParts.add(i);
-      done++;
-      doneSize += part.size;
-      hooks.progress?.(done, plan.parts.length, doneSize / totalSize);
+      doneSize += size;
+      hooks.progress?.(done, plan.parts.length, Math.min(1, doneSize / totalSize));
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, mesher.concurrency) }, (_, slot) => run(slot)));
-  const failed = [...failedParts].sort((a, b) => a - b).map((i) => plan.parts[i].name);
+  const partMeshes = pieces.map((p) => p.flat());
+  const names = (set: Set<number>) => [...set].sort((a, b) => a - b).map((i) => plan.parts[i].name);
+  const failed = names(failedParts);
+  failedParts.forEach((i) => incompleteParts.delete(i));
+  const incomplete = names(incompleteParts);
   const parseMs = performance.now() - t0;
 
   hooks.placing?.();
@@ -687,7 +881,7 @@ export async function importSplit(structure: StepStructure, plan: SplitPlan, mes
         triangles,
         meshCount: meshes.length,
         hierarchy: 'step',
-        split: { parts: plan.parts.length, instances: plan.instances, failed, unplaced: plan.unplaced },
+        split: { parts: plan.parts.length, instances: plan.instances, failed, incomplete, unplaced: plan.unplaced },
       },
     },
     transfer: [...buffers],

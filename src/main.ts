@@ -194,11 +194,12 @@ class App {
     const model = new Model(result, name);
     this.setModel(model, { fileSize: size, totalMs: performance.now() - this.loadStart });
     this.hideLoading();
-    const failed = result.stats.split?.failed ?? [];
-    if (failed.length) {
-      const names = failed.slice(0, 3).map((n) => `「${n}」`).join('、');
-      this.showToast(`有 ${failed.length} 个零件未能生成网格，未显示：${names}${failed.length > 3 ? ' 等' : ''}`, 'error');
-    }
+    const { failed = [], incomplete = [] } = result.stats.split ?? {};
+    const names = (parts: string[]) => `${parts.slice(0, 3).map((n) => `「${n}」`).join('、')}${parts.length > 3 ? ' 等' : ''}`;
+    const problems: string[] = [];
+    if (failed.length) problems.push(`有 ${failed.length} 个零件未能生成网格，未显示：${names(failed)}`);
+    if (incomplete.length) problems.push(`有 ${incomplete.length} 个零件的部分实体未能生成网格，显示不完整：${names(incomplete)}`);
+    if (problems.length) this.showToast(problems.join('；'), 'error');
     return true;
   }
 
