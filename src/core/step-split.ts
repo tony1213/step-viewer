@@ -290,6 +290,8 @@ export interface Body {
 
 /** Parts above this many bytes are meshed in several pieces (about 35 MB of heap per MB of STEP). */
 const PIECE_MAX = 20 * 1024 * 1024;
+/** OpenCascade runs allowed per part for isolating bodies and faces it cannot mesh */
+const MAX_RETRIES = 400;
 
 function pushTo<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   const arr = map.get(key);
@@ -432,7 +434,20 @@ class PartCutter {
     return out;
   }
 
-  /** The statements of `owner`s with only the given bodies left in their item lists. */
+  /** The faces of a solid or shell body, as bodies of their shell; empty when it has fewer than two. */
+  faces(body: Body): Body[] {
+    const { ix } = this;
+    let k = ix.find(body.item);
+    if (k >= 0 && typeName(ix, k) === 'MANIFOLD_SOLID_BREP') k = ix.find(ref(entityArgs(ix, k)[1]) ?? -1); // ( name, outer )
+    if (k < 0 || (typeName(ix, k) !== 'CLOSED_SHELL' && typeName(ix, k) !== 'OPEN_SHELL')) return [];
+    const faces = list(entityArgs(ix, k)[1]) // ( name, faces )
+      .map(ref)
+      .filter((f): f is number => f !== null)
+      .map((item) => ({ owner: k, item, rep: k, size: 0 }));
+    return faces.length > 1 ? faces : [];
+  }
+
+  /** The statements of `owner`s with only the given bodies (or faces) left in their item lists. */
   private trimmed(all: Body[], keep: Body[]): Map<number, { text: string; refs: number[] }> {
     const { ix } = this;
     const kept = new Set(keep.map((b) => `${b.owner}/${b.item}`));
@@ -584,7 +599,9 @@ export interface SplitPlan {
   deflection: number;
   /** the solids and shells of a part */
   bodies(part: SplitPart): Body[];
-  /** the file with only some bodies (`keep`, out of `all`) of a part */
+  /** the faces of a body, when it has several */
+  faces(body: Body): Body[];
+  /** the file with only some bodies (`keep`, out of `all`) of a part; faces of a kept body can be trimmed the same way */
   slice(part: SplitPart, all: Body[], keep: Body[]): PartFile;
 }
 
@@ -651,6 +668,7 @@ export function planSplit(structure: StepStructure): SplitPlan {
     unplaced,
     deflection,
     bodies: (part) => cutter.bodies(structure.defs.get(part.def)!),
+    faces: (body) => cutter.faces(body),
     slice: (part, all, keep) => cutter.cutFile(structure.defs.get(part.def)!, all, keep),
   };
 }
@@ -802,24 +820,54 @@ export async function importSplit(structure: StepStructure, plan: SplitPlan, mes
   let done = 0;
   let doneSize = 0;
   const t0 = performance.now();
-  /** OpenCascade meshes all bodies of a file or none (one bad body, a full heap): on failure try halves. */
+  /** retries per part after a failure (halving bodies, then faces), so a badly broken part cannot take forever */
+  const retries = plan.parts.map(() => MAX_RETRIES);
+  const tryMesh = async (slot: number, i: number, file: PartFile): Promise<MeshData[]> => {
+    try {
+      return await mesher.mesh(slot, writePartFile(ix, file), params);
+    } catch (e) {
+      console.warn(`零件「${plan.parts[i].name}」解析失败`, e);
+      return [];
+    }
+  };
+  /**
+   * OpenCascade meshes all bodies of a file or none: one bad body (or a full heap) leaves the whole file
+   * without triangles. On failure, try halves.
+   */
   const meshBodies = async (slot: number, i: number, keep: Body[] | null): Promise<MeshData[]> => {
     const part = plan.parts[i];
-    try {
-      const file = keep ? plan.slice(part, bodiesOf(i), keep) : part;
-      const meshes = await mesher.mesh(slot, writePartFile(ix, file), params);
-      if (meshes.length) return meshes;
-    } catch (e) {
-      console.warn(`零件「${part.name}」解析失败`, e);
-    }
+    const meshes = await tryMesh(slot, i, keep ? plan.slice(part, bodiesOf(i), keep) : part);
+    if (meshes.length) return meshes;
     const bodies = keep ?? bodiesOf(i);
-    if (bodies.length < 2) {
+    if (bodies.length === 1) return meshFaces(slot, i, bodies[0], plan.faces(bodies[0]), null);
+    if (bodies.length < 2 || (retries[i] -= 2) < 0) {
       incompleteParts.add(i);
       return [];
     }
     const half = bodies.length >> 1;
     const first = await meshBodies(slot, i, bodies.slice(0, half));
     return first.concat(await meshBodies(slot, i, bodies.slice(half)));
+  };
+  /** The same within one body: a face whose edges do not lie on its surface leaves the whole body empty. */
+  const meshFaces = async (slot: number, i: number, body: Body, faces: Body[], keep: Body[] | null): Promise<MeshData[]> => {
+    const subset = keep ?? faces;
+    let meshes: MeshData[] = [];
+    if (keep) {
+      meshes = await tryMesh(slot, i, plan.slice(plan.parts[i], [...bodiesOf(i), ...faces], [body, ...keep]));
+      // a bad face can also take some good ones with it
+      if (meshes.reduce((n, m) => n + m.faceRanges.length / 2, 0) >= subset.length) return meshes;
+      if (subset.length === 1) {
+        incompleteParts.add(i);
+        return meshes;
+      }
+    }
+    if (subset.length < 2 || (retries[i] -= 2) < 0) {
+      incompleteParts.add(i);
+      return meshes;
+    }
+    const half = subset.length >> 1;
+    const first = await meshFaces(slot, i, body, faces, subset.slice(0, half));
+    return first.concat(await meshFaces(slot, i, body, faces, subset.slice(half)));
   };
   const run = async (slot: number) => {
     while (next < queue.length) {

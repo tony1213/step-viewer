@@ -149,7 +149,7 @@ export class InfoPanel {
       notice += `<div class="notice">${fmtInt(s.split.failed.length)} 个零件未能生成网格，未显示：${esc(s.split.failed.join('、'))}</div>`;
     }
     if (s.split?.incomplete.length) {
-      notice += `<div class="notice">${fmtInt(s.split.incomplete.length)} 个零件的部分实体未能生成网格，显示不完整：${esc(s.split.incomplete.join('、'))}</div>`;
+      notice += `<div class="notice">${fmtInt(s.split.incomplete.length)} 个零件有部分面无法生成网格（文件中这些面的几何有误），显示不完整：${esc(s.split.incomplete.join('、'))}</div>`;
     }
     if (s.split?.unplaced) {
       notice += `<div class="notice">${fmtInt(s.split.unplaced)} 个实例缺少位置信息，显示在所属装配的原点。</div>`;

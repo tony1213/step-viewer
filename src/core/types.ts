@@ -53,7 +53,7 @@ export interface ImportStats {
     instances: number;
     /** names of parts OpenCascade could not mesh */
     failed: string[];
-    /** names of parts some of whose solids / shells could not be meshed */
+    /** names of parts some of whose solids, shells or faces could not be meshed */
     incomplete: string[];
     /** occurrences whose placement could not be read (shown at their parent's origin) */
     unplaced: number;

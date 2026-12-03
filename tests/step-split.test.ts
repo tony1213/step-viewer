@@ -241,3 +241,45 @@ describe('a part OpenCascade cannot mesh in one go', () => {
     expect(result.stats.split).toMatchObject({ failed: [], incomplete: ['BOARD'] });
   });
 });
+
+describe('a body with faces OpenCascade cannot mesh', () => {
+  const f = new StepFile();
+  const prod = f.product('HOUSING', f.mm);
+  const names = ['F1', 'F2', 'BAD', 'F4', 'F5', 'TAKER', 'F7'];
+  const faces = names.map((n, i) => f.add(`ADVANCED_FACE ( '${n}', ( #${f.add(`VERTEX_POINT ( 'NONE', #${f.add(`CARTESIAN_POINT ( 'NONE', ( ${i}.0, 1.0, 0.0 ) )`)} )`)} ), #1, .T. )`));
+  const shell = f.add(`CLOSED_SHELL ( 'NONE', ( ${faces.map((id) => `#${id}`).join(', ')} ) )`);
+  const solid = f.add(`MANIFOLD_SOLID_BREP ( 'BODY', #${shell} )`);
+  const rep = f.add(`ADVANCED_BREP_SHAPE_REPRESENTATION ( '', ( #${solid}, #${prod.origin} ), #${f.mm} )`);
+  f.add(`SHAPE_REPRESENTATION_RELATIONSHIP ( 'NONE', 'NONE', #${prod.sr}, #${rep} )`);
+  const structure = parseStepStructure(f.bytes());
+  const plan = planSplit(structure);
+
+  it('keeps every face it can mesh', async () => {
+    // BAD leaves the whole file without triangles; TAKER silently drops F1 when meshed together with it
+    const reader: StepReader = {
+      ReadStepFile: (bytes): OcctResult => {
+        const text = new TextDecoder().decode(bytes);
+        const present = names.filter((n) => text.includes(`'${n}'`));
+        const meshed = present.includes('BAD') ? [] : present.filter((n) => !(n === 'F1' && present.includes('TAKER')));
+        return {
+          success: true,
+          root: { name: '', meshes: [], children: [] },
+          meshes: meshed.length
+            ? [
+                {
+                  name: meshed.join(','),
+                  attributes: { position: { array: [0, 0, 0, 10, 0, 0, 0, 5, 0] } },
+                  index: { array: meshed.flatMap(() => [0, 1, 2]) },
+                  brep_faces: meshed.map((_, i) => ({ first: i, last: i, color: null })),
+                },
+              ]
+            : [],
+        };
+      },
+    };
+    const { result } = await importSplit(structure, plan, inProcessMesher(async () => reader));
+    const shown = result.meshes.flatMap((m) => m.name.split(',')).sort();
+    expect(shown).toEqual(['F1', 'F2', 'F4', 'F5', 'F7', 'TAKER']);
+    expect(result.stats.split).toMatchObject({ failed: [], incomplete: ['HOUSING'] });
+  });
+});

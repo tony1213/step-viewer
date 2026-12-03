@@ -198,7 +198,7 @@ class App {
     const names = (parts: string[]) => `${parts.slice(0, 3).map((n) => `「${n}」`).join('、')}${parts.length > 3 ? ' 等' : ''}`;
     const problems: string[] = [];
     if (failed.length) problems.push(`有 ${failed.length} 个零件未能生成网格，未显示：${names(failed)}`);
-    if (incomplete.length) problems.push(`有 ${incomplete.length} 个零件的部分实体未能生成网格，显示不完整：${names(incomplete)}`);
+    if (incomplete.length) problems.push(`有 ${incomplete.length} 个零件有部分面无法生成网格（文件中这些面的几何有误），显示不完整：${names(incomplete)}`);
     if (problems.length) this.showToast(problems.join('；'), 'error');
     return true;
   }
