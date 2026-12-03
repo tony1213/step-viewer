@@ -38,6 +38,12 @@ STEP_SAMPLE_LARGE=/path/big.STEP npm test   # part-by-part import of a file too 
 
 Measure parse speed in headless Chrome. A tab with a debugger attached (for example Claude in Chrome) runs WASM about 5× slower, because the debugger disables tier-up.
 
+**Checking a load in a real browser:**
+- Run `npm run build`, then `vite preview` on a port other than 5280.
+- Open the page with `?debug` in headless Chrome. Hand the file to `#file-input` with the CDP command `DOM.setFileInputFiles`; this is the same path as the 打开文件 button.
+- `window.stepViewer.model` is set once the load has finished. Errors appear in `#toast`.
+- Attach CDP to the page only, without enabling `Debugger`, or WASM runs about 5× slower.
+
 ## Deployment
 
 **Pushing to `main` publishes the public site.** `.github/workflows/deploy.yml` runs `npm ci`, `npm test` and `npm run build`, then deploys `dist/` to GitHub Pages at https://tony1213.github.io/step-viewer/.
@@ -86,6 +92,9 @@ Measure parse speed in headless Chrome. A tab with a debugger attached (for exam
   - `core/step-structure.ts` reads the product structure (NAUO links) and predicts the order in which OpenCascade emits meshes.
   - It checks that prediction against the mesh names and rebuilds the real tree.
   - `stats.hierarchy` records the outcome: `'step'`, `'partial'`, or `'flat'` when it falls back to OpenCascade's tree.
+- **Never turn a whole STEP file into one string.** V8 strings end at about 537 million characters, and files can be larger.
+  - `StepIndex` (`core/step-structure.ts`) holds the bytes; every scan works on them.
+  - `latin1` decodes single statements.
 - **`src/core` is pure and DOM-free.**
   - `tsconfig.node.json` type-checks it without the DOM lib.
   - The same code runs in workers, on the main thread and in Node tests.
@@ -100,12 +109,19 @@ OpenCascade's WASM heap is capped at 2 GB, and it needs roughly 35 MB of heap pe
   - `planSplit` cuts each part into a standalone STEP file (`writePartFile`): the entity closure of its shape representations, plus their styled items.
   - `importSplit` meshes each unique part once through a `Mesher`: up to 4 nested `mesh.worker`s. `inProcessMesher` is used instead in Node tests, and in the browser when fewer than 2 helpers fit (CPU cores, `deviceMemory`) or there is only one part.
   - Parts are meshed with an absolute deflection derived from the whole assembly's bounding box (`SplitPlan.deflection`), so they match a whole-file read. A per-part `bounding_box_ratio` would mesh small parts far more finely.
-  - A part over 20 MB (`PIECE_MAX`) is meshed as several groups of its solids / shells (`SplitPlan.bodies` / `slice`). A part or group that yields no mesh is retried in halves, because one bad body makes OpenCascade mesh nothing. A single body that fails is then retried in halves of its faces (`SplitPlan.faces`): a face whose edges do not lie on its surface leaves the whole body empty, and can silently drop good faces meshed with it. `MAX_RETRIES` caps the OpenCascade runs per part. Parts that still lack bodies or faces are listed in `stats.split.incomplete`.
+  - **Grouping:** a part over 20 MB (`PIECE_MAX`) is meshed as several groups of its solids and shells (`SplitPlan.bodies` / `slice`).
+  - **Halving bodies:** a part or group that yields no mesh is retried in halves, because one bad body makes OpenCascade mesh nothing.
+  - **Halving faces:** a single body that fails is then retried in halves of its faces (`SplitPlan.faces`). A face whose edges do not lie on its surface leaves the whole body empty, and can silently drop good faces meshed with it, so face groups are also checked by face count.
+  - **Limits:** `MAX_RETRIES` caps the OpenCascade runs per part. Parts that still lack bodies or faces are listed in `stats.split.incomplete`.
   - Points that only anchor a `LINE` are left out of the part bounds; they can lie hundreds of metres away and would ruin the deflection.
   - Each occurrence is then placed via NAUO → CDSR → representation relationship → `ITEM_DEFINED_TRANSFORMATION`, with unit conversion such as inches to mm.
 - **Files up to 60 MB (`WHOLE_MAX`)** are read whole instead if any occurrence's placement cannot be read, unless `?split=1` forced the split.
 - **A whole-file read that yields 0 triangles** is retried part by part, unless `?split=0`.
 - **Never turn a whole STEP file into one string:** V8 strings end at about 537 million characters, and files can be larger. `StepIndex` holds bytes; `latin1` decodes single statements.
+- **Memory:** a `mesh.worker` meshing one group (at most 20 MB of STEP) stays under 1 GB. Loading a 600 MB file takes Chrome to about 8 GB in total, so machines with little memory may not manage it.
+- **Finding missing faces:** OpenCascade fails silently. A file can come back without any triangles, or single faces inside a mesh can have empty ranges.
+  - To find the bad bodies or faces, mesh each one alone in Node: `meshPartFile` on `writePartFile(ix, plan.slice(part, [...bodies, ...plan.faces(body)], [body, face]))`.
+  - A typical bad face is a `PLANE` whose B-spline edges lie clearly further from the plane than the file's `UNCERTAINTY_MEASURE`. That is an error in the file, and the viewer cannot repair it.
 - **SolidWorks convention:** it writes the assembly as `rep_1` of the placing relationship. The transform's direction is therefore decided by which representation belongs to the child.
 
 ### Tests
@@ -120,3 +136,4 @@ OpenCascade's WASM heap is capped at 2 GB, and it needs roughly 35 MB of heap pe
 
 - Commit messages: `feat: …`, `fix: …`, `ci: …`, `docs: …`, with the description in Chinese.
 - Dev and preview servers bind to 127.0.0.1:5280 only.
+- Warnings about parts without meshes (未能生成网格 / 显示不完整) exist twice: as a toast in `src/main.ts` and in the model panel in `src/ui/info-panel.ts`. Change both.
