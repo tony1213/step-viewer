@@ -106,6 +106,7 @@ class App {
     this.viewer.setUpAxis(this.settings.upAxis);
     this.viewer.setProjection(this.settings.projection);
     this.viewer.onInteract = () => this.hideContextMenu();
+    this.viewer.pivotAt = (x, y) => (this.model ? (pick(this.viewer, this.model, x, y)?.point ?? null) : null);
 
     this.tree = new AssemblyTree($('#tree'), {
       select: (n) => this.select(n, 'tree'),

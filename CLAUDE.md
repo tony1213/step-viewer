@@ -66,6 +66,8 @@ Measure parse speed in headless Chrome. A tab with a debugger attached (for exam
    - Its typed-array buffers are transferred to the main thread, not copied.
 4. **`src/viewer/model.ts` (`Model`)** turns the tree into three.js groups, display modes and section caps.
    - `Viewer` owns the renderer, both cameras, the controls and the up axis.
+   - Left-drag rotation is `Viewer`'s own (`src/viewer/orbit.ts`): free rotation about the model point under the press (`viewer.pivotAt`, which `App` answers with `pick`), else about the orbit target. OrbitControls only pans and zooms (`enableRotate = false`).
+   - `camera.up` always follows the camera's screen-up, so the `lookAt` in `OrbitControls.update` never turns the view. Camera animations slerp the quaternion: standard views and the axis gizmo end upright, while F, Z and double-click keep the roll.
    - `Viewer` renders on demand only. After changing anything visible, call `viewer.requestRender()`; screenshots use `renderNow()`.
    - `picking` (BVH), `measure`, `section`, `explode` and `export` all operate on the `Model`.
    - The page skeleton (toolbar, panels, help) is static markup in `index.html`. `App` looks elements up by id with `$()`, which throws when one is missing, and routes clicks on `[data-action]` elements through `runAction`.
@@ -77,7 +79,7 @@ Measure parse speed in headless Chrome. A tab with a debugger attached (for exam
   - `MeshData.position` is already placed, and scene-tree nodes carry no transforms.
   - Explode only offsets groups.
   - Measurements keep their points in mesh coordinates and are re-evaluated after an explode.
-  - The up axis only changes the camera and the standard views; the model itself is never rotated.
+  - The up axis only orients the standard views (rotation is free); the model itself is never rotated.
   - GLB export scales to metres and rotates the chosen up axis to +Y.
 - **B-rep faces are triangle ranges.** `MeshData.faceRanges` holds one inclusive `[first, last]` pair per B-rep face.
   - Picking (`findFace`), face highlighting, per-face colours, the area and perimeter in `core/geom.ts`, and edge extraction all rely on these ranges.

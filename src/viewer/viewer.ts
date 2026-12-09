@@ -3,6 +3,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { CSS2DRenderer } from 'three/addons/renderers/CSS2DRenderer.js';
 import { AxisGizmo } from './gizmo';
+import { orbitAbout, rotateRadPerPixel, syncUp, uprightQuaternion } from './orbit';
 
 export type UpAxis = '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z';
 export type ViewName = 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom' | 'iso';
@@ -32,8 +33,8 @@ export const upVector = (axis: UpAxis) => new THREE.Vector3(...AXIS_VEC[axis]);
 interface CameraAnimation {
   start: number;
   duration: number;
-  fromDir: THREE.Vector3;
-  rot: THREE.Quaternion;
+  fromQuat: THREE.Quaternion;
+  toQuat: THREE.Quaternion;
   fromLen: number;
   toLen: number;
   fromTarget: THREE.Vector3;
@@ -59,6 +60,8 @@ export class Viewer {
   readonly beforeRender = new Set<() => void>();
   /** called when the user starts dragging / zooming */
   onInteract: () => void = () => {};
+  /** Point a rotation drag pressed at (clientX, clientY) turns about: the model surface there; null → the orbit target. */
+  pivotAt: (clientX: number, clientY: number) => THREE.Vector3 | null = () => null;
 
   private readonly headlight = new THREE.DirectionalLight(0xffffff, 1.35);
   private readonly gizmo: AxisGizmo;
@@ -93,8 +96,9 @@ export class Viewer {
     this.attachHeadlight();
 
     this.gizmo = new AxisGizmo(container, (dir) => this.lookFrom(dir));
-    this.createControls(new THREE.Vector3());
     this.perspCamera.position.set(300, 200, 300);
+    this.createControls(new THREE.Vector3());
+    this.bindRotate();
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
@@ -182,16 +186,20 @@ export class Viewer {
     this.camera.add(this.headlight.target);
   }
 
+  /**
+   * OrbitControls only pans and zooms; rotation is our own (bindRotate). `camera.up` always follows the camera's
+   * screen-up, so the lookAt in OrbitControls.update never changes the orientation.
+   */
   private createControls(target: THREE.Vector3): void {
     this.controls?.dispose();
-    this.perspCamera.up.copy(upVector(this.upAxis));
-    this.orthoCamera.up.copy(upVector(this.upAxis));
+    syncUp(this.camera);
     const c = new OrbitControls(this.camera, this.renderer.domElement);
     c.target.copy(target);
+    c.enableRotate = false;
     c.zoomToCursor = true;
     c.screenSpacePanning = true;
-    c.rotateSpeed = 0.9;
     c.zoomSpeed = 1.6;
+    // LEFT stays ROTATE so that Shift/Ctrl + left-drag still pans
     c.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.PAN };
     c.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN };
     c.minZoom = 1e-3;
@@ -204,6 +212,50 @@ export class Viewer {
     this.controls = c;
     this.applyDistanceLimits();
     c.update();
+    syncUp(this.camera);
+  }
+
+  /** Left-drag (one finger on touch screens) turns the view freely about the point it was pressed on. */
+  private bindRotate(): void {
+    const el = this.renderer.domElement;
+    const touches = new Set<number>();
+    // pivot: undefined until the first move, null when nothing was under the pointer
+    let drag: { id: number; x: number; y: number; pivot: THREE.Vector3 | null | undefined } | null = null;
+    el.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'touch') touches.add(e.pointerId);
+      if (touches.size > 1) {
+        // a second finger hands over to OrbitControls' pinch zoom and pan
+        drag = null;
+        return;
+      }
+      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, pivot: undefined };
+      el.setPointerCapture(e.pointerId);
+      this.anim = null;
+      this.onInteract();
+    });
+    el.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      if (!(e.buttons & 1)) {
+        drag = null;
+        return;
+      }
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      if (dx === 0 && dy === 0) return;
+      // picked on the first move, while the camera is still as it was at the press; a plain click never picks
+      if (drag.pivot === undefined) drag.pivot = this.pivotAt(drag.x, drag.y);
+      drag.x = e.clientX;
+      drag.y = e.clientY;
+      orbitAbout(this.camera, this.controls.target, drag.pivot ?? this.controls.target, dx, dy, rotateRadPerPixel(el.clientHeight));
+      this.requestRender();
+    });
+    const end = (e: PointerEvent) => {
+      touches.delete(e.pointerId);
+      if (drag?.id === e.pointerId) drag = null;
+    };
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
   }
 
   private applyDistanceLimits(): void {
@@ -251,10 +303,10 @@ export class Viewer {
     this.requestRender();
   }
 
+  /** The up axis only orients the standard views (rotation is free); App follows up with the iso view. */
   setUpAxis(axis: UpAxis): void {
     this.upAxis = axis;
     this.anim = null;
-    this.createControls(this.controls.target.clone());
   }
 
   viewDirection(name: ViewName): THREE.Vector3 {
@@ -279,59 +331,54 @@ export class Viewer {
     }
   }
 
-  /** Camera direction (from target towards camera). */
-  currentDirection(): THREE.Vector3 {
-    return this.camera.position.clone().sub(this.controls.target).normalize();
+  /** Camera orientation for looking from `dir` with the up axis at the top of the screen. */
+  private upright(dir: THREE.Vector3): THREE.Quaternion {
+    return uprightQuaternion(dir, upVector(this.upAxis));
   }
 
-  /** Fit `box` into the view, looking from `direction` (default: current direction). */
+  /** Fit `box` into the view: upright from `direction` (standard views), else keeping the current orientation and roll. */
   fit(box: THREE.Box3, direction?: THREE.Vector3, animate = true): void {
     if (box.isEmpty()) return;
     const sphere = box.getBoundingSphere(new THREE.Sphere());
     const r = Math.max(sphere.radius, 1e-3);
-    const dir = (direction ?? this.currentDirection()).clone().normalize();
+    const quat = direction ? this.upright(direction) : this.camera.quaternion;
     if (this.camera instanceof THREE.PerspectiveCamera) {
       const vFov = THREE.MathUtils.degToRad(FOV);
       const hFov = 2 * Math.atan(Math.tan(vFov / 2) * this.aspect());
       const d = (r / Math.sin(Math.min(vFov, hFov) / 2)) * 1.04;
-      this.animateTo(sphere.center.clone().addScaledVector(dir, d), sphere.center, undefined, animate);
+      this.animateTo(sphere.center, d, quat, undefined, animate);
     } else {
       const need = 2 * r * 1.08 * Math.max(1, 1 / this.aspect());
       const d = Math.max(this.bounds.radius, r) * 4;
-      this.animateTo(sphere.center.clone().addScaledVector(dir, d), sphere.center, this.orthoHeight / need, animate);
+      this.animateTo(sphere.center, d, quat, this.orthoHeight / need, animate);
     }
   }
 
-  /** Look at the current target from `dir`, keeping the distance (axis gizmo). */
+  /** Look at the current target from `dir`, upright, keeping the distance (axis gizmo). */
   lookFrom(dir: THREE.Vector3): void {
     const up = upVector(this.upAxis);
     const d = dir.clone().normalize();
     if (Math.abs(d.dot(up)) > 0.999) d.addScaledVector(new THREE.Vector3(...FRONT_OF[this.upAxis]), 1e-3).normalize();
     const dist = this.camera.position.distanceTo(this.controls.target);
-    this.animateTo(this.controls.target.clone().addScaledVector(d, dist), this.controls.target.clone(), undefined, true);
+    this.animateTo(this.controls.target, dist, this.upright(d), undefined, true);
   }
 
-  /** Make `point` the orbit center without moving the view direction (double-click). */
+  /** Move `point` to the middle of the view, keeping orientation and distance; it becomes the orbit target (double-click). */
   setOrbitCenter(point: THREE.Vector3): void {
-    const offset = this.camera.position.clone().sub(this.controls.target);
-    this.animateTo(point.clone().add(offset), point, undefined, true);
+    const dist = this.camera.position.distanceTo(this.controls.target);
+    this.animateTo(point, dist, this.camera.quaternion, undefined, true);
   }
 
-  private animateTo(pos: THREE.Vector3, target: THREE.Vector3, zoom: number | undefined, animate: boolean): void {
+  /** Animate to looking at `target` from `len` away with orientation `quat` (and ortho `zoom`). */
+  private animateTo(target: THREE.Vector3, len: number, quat: THREE.Quaternion, zoom: number | undefined, animate: boolean): void {
     const cam = this.camera;
-    const fromOffset = cam.position.clone().sub(this.controls.target);
-    const toOffset = pos.clone().sub(target);
-    const fromLen = fromOffset.length() || 1;
-    const toLen = toOffset.length() || 1;
-    const fromDir = fromOffset.normalize();
-    const toDir = toOffset.normalize();
     const anim: CameraAnimation = {
       start: performance.now(),
       duration: animate ? 380 : 0,
-      fromDir,
-      rot: new THREE.Quaternion().setFromUnitVectors(fromDir, toDir),
-      fromLen,
-      toLen,
+      fromQuat: cam.quaternion.clone(),
+      toQuat: quat.clone(),
+      fromLen: cam.position.distanceTo(this.controls.target) || 1,
+      toLen: len || 1,
       fromTarget: this.controls.target.clone(),
       toTarget: target.clone(),
       fromZoom: cam.zoom,
@@ -346,14 +393,14 @@ export class Viewer {
     const a = this.anim!;
     const t = a.duration > 0 ? Math.min(1, (now - a.start) / a.duration) : 1;
     const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-    const q = new THREE.Quaternion().slerp(a.rot, e);
-    const dir = a.fromDir.clone().applyQuaternion(q);
-    const target = a.fromTarget.clone().lerp(a.toTarget, e);
+    const cam = this.camera;
+    const target = this.controls.target.lerpVectors(a.fromTarget, a.toTarget, e);
     const len = a.fromLen + (a.toLen - a.fromLen) * e;
-    this.controls.target.copy(target);
-    this.camera.position.copy(target).addScaledVector(dir, len);
-    this.camera.zoom = a.fromZoom + (a.toZoom - a.fromZoom) * e;
-    this.camera.updateProjectionMatrix();
+    cam.quaternion.slerpQuaternions(a.fromQuat, a.toQuat, e);
+    syncUp(cam);
+    cam.position.set(0, 0, len).applyQuaternion(cam.quaternion).add(target);
+    cam.zoom = a.fromZoom + (a.toZoom - a.fromZoom) * e;
+    cam.updateProjectionMatrix();
     this.controls.update();
     this.dirty = true;
     if (t >= 1) this.anim = null;
