@@ -123,8 +123,9 @@ svg {
 
 .statusbar {
   grid-column: 1 / -1;
-  display: flex;
-  justify-content: space-between;
+  /* the copyright stays centred under the 3D view, whatever the texts on either side */
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   gap: 16px;
   padding: 4px 12px;
   font-size: 12px;
@@ -136,6 +137,7 @@ svg {
 }
 
 #status-stats {
+  justify-self: end;
   font-variant-numeric: tabular-nums;
 }
 
