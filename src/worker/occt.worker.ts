@@ -3,9 +3,9 @@ import occtimportjs, { type OcctModule } from 'occt-import-js';
 import wasmUrl from 'occt-import-js/dist/occt-import-js.wasm?url';
 import { MESH_PARAMS } from '../core/mesh-params';
 import { processOcctResult, type PipelineOutput } from '../core/pipeline';
-import { importSplit, inProcessMesher, planSplit, type Mesher } from '../core/step-split';
+import { importSplit, inProcessMesher, planSplit, type Mesher, type PartMeshes } from '../core/step-split';
 import { parseStepStructure, type StepStructure } from '../core/step-structure';
-import type { MeshData, OcctResult } from '../core/types';
+import type { OcctResult } from '../core/types';
 import type { MeshJob, MeshReply, WorkerRequest, WorkerResponse } from './protocol';
 
 /**
@@ -39,11 +39,14 @@ function read(occt: OcctModule, format: WorkerRequest['format'], bytes: Uint8Arr
   }
 }
 
-/** Parts are meshed by helper workers (one OpenCascade each); memory per helper stays well below 1 GB. */
-function workerMesher(parts: number): Mesher | null {
-  if (typeof Worker === 'undefined' || parts < 2) return null;
+/**
+ * Parts (or pieces of big parts) are meshed by helper workers, one OpenCascade each; a helper meshing a piece
+ * of at most 20 MB of STEP stays under about 1.3 GB.
+ */
+function workerMesher(pieces: number): Mesher | null {
+  if (typeof Worker === 'undefined' || pieces < 2) return null;
   const nav = navigator as Navigator & { deviceMemory?: number };
-  const count = Math.min(4, parts, Math.max(1, (nav.hardwareConcurrency || 2) - 1), Math.max(1, Math.floor((nav.deviceMemory ?? 8) / 2)));
+  const count = Math.min(4, pieces, Math.max(1, (nav.hardwareConcurrency || 2) - 1), Math.max(1, Math.floor((nav.deviceMemory ?? 8) / 2)));
   if (count < 2) return null;
   const spawn = () => new Worker(new URL('./mesh.worker.ts', import.meta.url), { type: 'module', name: 'occt-mesh' });
   let workers: Worker[];
@@ -57,12 +60,12 @@ function workerMesher(parts: number): Mesher | null {
     concurrency: count,
     mesh(slot, file, params) {
       const id = ++seq;
-      return new Promise<MeshData[]>((resolve, reject) => {
+      return new Promise<PartMeshes>((resolve, reject) => {
         const w = workers[slot];
         w.onmessage = (ev: MessageEvent<MeshReply>) => {
           if (ev.data.id !== id) return;
           if (ev.data.error) reject(new Error(ev.data.error));
-          else resolve(ev.data.meshes);
+          else resolve({ meshes: ev.data.meshes, faces: ev.data.faces });
         };
         w.onerror = (ev) => {
           ev.preventDefault();
@@ -97,7 +100,8 @@ async function readBySplit(structure: StepStructure, strict: boolean, occt?: Occ
   }
   const total = plan.parts.length;
   post({ type: 'stage', stage: 'parse', progress: 0, detail: `0 / ${total}` });
-  const mesher = workerMesher(total) ?? inProcessMesher(createOcct, occt);
+  // a single big part (e.g. a CATIA "AllCATPart" export) is meshed in pieces, in parallel as well
+  const mesher = workerMesher(plan.pieces) ?? inProcessMesher(createOcct, occt);
   try {
     return await importSplit(structure, plan, mesher, {
       progress: (done, _total, fraction) => post({ type: 'stage', stage: 'parse', progress: fraction, detail: `${done} / ${total}` }),

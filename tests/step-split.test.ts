@@ -283,3 +283,135 @@ describe('a body with faces OpenCascade cannot mesh', () => {
     expect(result.stats.split).toMatchObject({ failed: [], incomplete: ['HOUSING'] });
   });
 });
+
+/**
+ * OpenCascade stand-in: one mesh with a face per face name (`'name|`) in the file, nothing when `BAD` is
+ * there; `DUD` comes back as a face without triangles.
+ */
+function faceReader(names: string[], seen: string[] = []): StepReader {
+  return {
+    ReadStepFile: (bytes): OcctResult => {
+      const text = new TextDecoder().decode(bytes);
+      seen.push(text);
+      const present = names.filter((n) => text.includes(`'${n}|`));
+      const meshed = present.includes('BAD') ? [] : present.filter((n) => n !== 'DUD');
+      const faces = meshed.map((_, i) => ({ first: i, last: i, color: null }));
+      if (meshed.length < present.length) faces.push({ first: meshed.length, last: meshed.length - 1, color: null });
+      return {
+        success: true,
+        root: { name: '', meshes: [], children: [] },
+        meshes: meshed.length
+          ? [
+              {
+                name: meshed.join(','),
+                attributes: { position: { array: [0, 0, 0, 10, 0, 0, 0, 5, 0] } },
+                index: { array: meshed.flatMap(() => [0, 1, 2]) },
+                brep_faces: faces,
+              },
+            ]
+          : [],
+      };
+    },
+  };
+}
+
+const shownFaces = (meshes: { name: string }[]) => meshes.flatMap((m) => m.name.split(',')).sort();
+
+describe('a solid with voids too big for one OpenCascade run', () => {
+  const f = new StepFile();
+  const prod = f.product('HARNESS', f.mm);
+  const pad = 'x'.repeat(330_000);
+  const face = (name: string, i: number, padding = '') =>
+    f.add(`ADVANCED_FACE ( '${name}|${padding}', ( #${f.add(`VERTEX_POINT ( 'NONE', #${f.add(`CARTESIAN_POINT ( 'NONE', ( ${i}.0, 1.0, 0.0 ) )`)} )`)} ), #1, .T. )`);
+  const shell = (faces: number[]) => f.add(`CLOSED_SHELL ( 'NONE', ( ${faces.map((id) => `#${id}`).join(', ')} ) )`);
+  // 64 faces of 330 kB: more than the 20 MB OpenCascade is given at once
+  const outerNames = Array.from({ length: 64 }, (_, i) => `O${i}`);
+  const outer = shell(outerNames.map((n, i) => face(n, i, pad)));
+  const voidNames = [
+    ['V1', 'V2'],
+    ['V3', 'BAD'],
+  ];
+  const voids = voidNames.map((names) => f.add(`ORIENTED_CLOSED_SHELL ( 'NONE', *, #${shell(names.map((n, i) => face(n, i)))}, .F. )`));
+  const solid = f.add(`BREP_WITH_VOIDS ( 'BODY', #${outer}, ( ${voids.map((v) => `#${v}`).join(', ')} ) )`);
+  const rep = f.add(`ADVANCED_BREP_SHAPE_REPRESENTATION ( '', ( #${solid}, #${prod.origin} ), #${f.mm} )`);
+  f.add(`SHAPE_REPRESENTATION_RELATIONSHIP ( 'NONE', 'NONE', #${prod.sr}, #${rep} )`);
+  const structure = parseStepStructure(f.bytes());
+  const plan = planSplit(structure);
+
+  it('lists the faces of the outer shell and of the voids', () => {
+    const [body] = plan.bodies(plan.parts[0]);
+    expect(body.size).toBeGreaterThan(20 * 1024 * 1024);
+    expect(plan.faces(body)!.map((b) => b.solid)).toEqual(Array(68).fill(structure.index.find(solid)));
+  });
+
+  it('meshes groups of its faces, never the whole solid, and loses only the bad face', async () => {
+    const files: string[] = [];
+    const names = [...outerNames, ...voidNames.flat()];
+    const { result } = await importSplit(structure, plan, inProcessMesher(async () => faceReader(names, files)));
+    expect(shownFaces(result.meshes)).toEqual(names.filter((n) => n !== 'BAD').sort());
+    expect(result.stats.split).toMatchObject({ failed: [], incomplete: ['HARNESS'] });
+    const has = (text: string, n: string) => text.includes(`'${n}|`);
+    expect(files.some((t) => outerNames.every((n) => has(t, n)))).toBe(false);
+    // the file with only one face of the first void: the solid becomes a surface model of that void
+    const v2 = files.find((t) => names.filter((n) => has(t, n)).join() === 'V2')!;
+    expect(v2).toContain(`#${solid} = SHELL_BASED_SURFACE_MODEL ( 'BODY', ( #${voids[0]} ) )`);
+    expect(v2).not.toContain('BREP_WITH_VOIDS');
+  });
+});
+
+describe('a surface model with one shell', () => {
+  const f = new StepFile();
+  const prod = f.product('PANEL', f.mm);
+  const names = ['F1', 'BAD', 'F3', 'F4', 'DUD', 'F6'];
+  const faces = names.map((n, i) => f.add(`ADVANCED_FACE ( '${n}|', ( #${f.add(`VERTEX_POINT ( 'NONE', #${f.add(`CARTESIAN_POINT ( 'NONE', ( ${i}.0, 1.0, 0.0 ) )`)} )`)} ), #1, .T. )`));
+  const shell = f.add(`OPEN_SHELL ( 'NONE', ( ${faces.map((id) => `#${id}`).join(', ')} ) )`);
+  const model = f.add(`SHELL_BASED_SURFACE_MODEL ( 'NONE', ( #${shell} ) )`);
+  const rep = f.add(`MANIFOLD_SURFACE_SHAPE_REPRESENTATION ( '', ( #${model}, #${prod.origin} ), #${f.mm} )`);
+  f.add(`SHAPE_REPRESENTATION_RELATIONSHIP ( 'NONE', 'NONE', #${prod.sr}, #${rep} )`);
+  const structure = parseStepStructure(f.bytes());
+
+  it('loses only its bad face, and does not isolate faces returned without triangles', async () => {
+    const files: string[] = [];
+    const { result } = await importSplit(structure, planSplit(structure), inProcessMesher(async () => faceReader(names, files)));
+    expect(shownFaces(result.meshes)).toEqual(['F1', 'F3', 'F4', 'F6']);
+    expect(result.stats.split).toMatchObject({ failed: [], incomplete: ['PANEL'] });
+    // whole shell (nothing, because of BAD), F1 BAD F3, F1, BAD F3, BAD, F3, then F4 DUD F6 taken as it is
+    expect(files.length).toBe(7);
+    expect(files.filter((t) => t.includes("'DUD|"))).toHaveLength(2);
+  });
+});
+
+describe('a body of points and curves', () => {
+  const f = new StepFile();
+  const prod = f.product('CABLE', f.mm);
+  const shell = (name: string, x: number) =>
+    f.add(`OPEN_SHELL ( 'NONE', ( #${f.add(`ADVANCED_FACE ( '${name}|', ( #${f.add(`VERTEX_POINT ( 'NONE', #${f.add(`CARTESIAN_POINT ( 'NONE', ( ${x}.0, 1.0, 0.0 ) )`)} )`)} ), #1, .T. )`)} ) )`);
+  const model = f.add(`SHELL_BASED_SURFACE_MODEL ( 'NONE', ( #${shell('S1', 1)}, #${shell('S2', 2)} ) )`);
+  const point = f.add(`CARTESIAN_POINT ( 'NONE', ( 0.0, 0.0, 0.0 ) )`);
+  const line = f.add(`LINE ( 'NONE', #${point}, #${f.add(`VECTOR ( 'NONE', #${f.add(`DIRECTION ( 'NONE', ( 1.0, 0.0, 0.0 ) )`)}, 1.0 )`)} )`);
+  const wires = f.add(`GEOMETRIC_SET ( 'WIRES|', ( #${point}, #${line} ) )`);
+  const rep = f.add(`MANIFOLD_SURFACE_SHAPE_REPRESENTATION ( '', ( #${model}, #${wires}, #${prod.origin} ), #${f.mm} )`);
+  f.add(`SHAPE_REPRESENTATION_RELATIONSHIP ( 'NONE', 'NONE', #${prod.sr}, #${rep} )`);
+  const structure = parseStepStructure(f.bytes());
+  const plan = planSplit(structure);
+
+  it('has no faces to cut out', () => {
+    const bodies = plan.bodies(plan.parts[0]);
+    expect(bodies.map((b) => plan.faces(b)?.length)).toEqual([1, 1, 0]);
+  });
+
+  it('is not reported missing when it gives no triangles', async () => {
+    // a file with more than one body fills the heap: every body is meshed alone
+    const reader: StepReader = {
+      ReadStepFile: (bytes): OcctResult => {
+        const text = new TextDecoder().decode(bytes);
+        const present = ['S1', 'S2', 'WIRES'].filter((n) => text.includes(`'${n}|`));
+        const one = present.length === 1 && present[0] !== 'WIRES';
+        return faceReader(['S1', 'S2']).ReadStepFile(one ? bytes : new Uint8Array(), null) as OcctResult;
+      },
+    };
+    const { result } = await importSplit(structure, plan, inProcessMesher(async () => reader));
+    expect(shownFaces(result.meshes)).toEqual(['S1', 'S2']);
+    expect(result.stats.split).toMatchObject({ failed: [], incomplete: [] });
+  });
+});

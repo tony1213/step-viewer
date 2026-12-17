@@ -109,20 +109,23 @@ OpenCascade's WASM heap is capped at 2 GB, and it needs roughly 35 MB of heap pe
 
 - **Files over 30 MB (`SPLIT_ABOVE`) go through `core/step-split.ts`:**
   - `planSplit` cuts each part into a standalone STEP file (`writePartFile`): the entity closure of its shape representations, plus their styled items.
-  - `importSplit` meshes each unique part once through a `Mesher`: up to 4 nested `mesh.worker`s. `inProcessMesher` is used instead in Node tests, and in the browser when fewer than 2 helpers fit (CPU cores, `deviceMemory`) or there is only one part.
+  - `importSplit` meshes each unique part once through a `Mesher`: up to 4 nested `mesh.worker`s. `inProcessMesher` is used instead in Node tests, and in the browser when fewer than 2 helpers fit (CPU cores, `deviceMemory`) or the plan needs only one OpenCascade run (`SplitPlan.pieces`). A single big part, such as a CATIA "AllCATPart" export, still gets helpers for its pieces.
   - Parts are meshed with an absolute deflection derived from the whole assembly's bounding box (`SplitPlan.deflection`), so they match a whole-file read. A per-part `bounding_box_ratio` would mesh small parts far more finely.
-  - **Grouping:** a part over 20 MB (`PIECE_MAX`) is meshed as several groups of its solids and shells (`SplitPlan.bodies` / `slice`).
-  - **Halving bodies:** a part or group that yields no mesh is retried in halves, because one bad body makes OpenCascade mesh nothing.
-  - **Halving faces:** a single body that fails is then retried in halves of its faces (`SplitPlan.faces`). A face whose edges do not lie on its surface leaves the whole body empty, and can silently drop good faces meshed with it, so face groups are also checked by face count.
+  - **Grouping:** a part over 20 MB (`PIECE_MAX`) is meshed as several groups of its solids and shells (`SplitPlan.bodies` / `slice`). A single solid or shell over 20 MB is meshed as groups of its faces right away; trying it whole would only fill the heap.
+  - **Halving bodies:** a part or group that yields no mesh is retried in halves, because one bad body makes OpenCascade mesh nothing. A body without faces or surfaces (for example a `GEOMETRIC_SET` of points and curves) yields no mesh by nature and is not counted as missing.
+  - **Halving faces:** a single body that fails is then retried in halves of its faces (`SplitPlan.faces`: the outer shell and voids of a solid, the shell of a surface model).
+    - A face whose edges do not lie on its surface leaves the whole body empty, and can leave good faces out of the result, so a face group must also return at least as many faces as it holds (`PartMeshes.faces`; OpenCascade splits some faces while healing, so it can return more).
+    - Faces returned without triangles count as returned. They fail alone too, and isolating each one costs dozens of runs; a whole-file read leaves them out the same way.
+  - **Slicing a solid:** a file with only some faces of a solid writes the solid as a `SHELL_BASED_SURFACE_MODEL` of the shells that keep faces. Left as a solid, OpenCascade can drop all of it, for example when only faces of a void are kept.
   - **Limits:** `MAX_RETRIES` caps the OpenCascade runs per part. Parts that still lack bodies or faces are listed in `stats.split.incomplete`.
   - Points that only anchor a `LINE` are left out of the part bounds; they can lie hundreds of metres away and would ruin the deflection.
   - Each occurrence is then placed via NAUO → CDSR → representation relationship → `ITEM_DEFINED_TRANSFORMATION`, with unit conversion such as inches to mm.
 - **Files up to 60 MB (`WHOLE_MAX`)** are read whole instead if any occurrence's placement cannot be read, unless `?split=1` forced the split.
 - **A whole-file read that yields 0 triangles** is retried part by part, unless `?split=0`.
 - **Never turn a whole STEP file into one string:** V8 strings end at about 537 million characters, and files can be larger. `StepIndex` holds bytes; `latin1` decodes single statements.
-- **Memory:** a `mesh.worker` meshing one group (at most 20 MB of STEP) stays under 1 GB. Loading a 600 MB file takes Chrome to about 8 GB in total, so machines with little memory may not manage it.
+- **Memory:** a `mesh.worker` meshing one group (at most 20 MB of STEP) needs up to about 1.3 GB of WebAssembly heap. Loading a 600 MB file takes Chrome to about 8 GB in total, so machines with little memory may not manage it.
 - **Finding missing faces:** OpenCascade fails silently. A file can come back without any triangles, or single faces inside a mesh can have empty ranges.
-  - To find the bad bodies or faces, mesh each one alone in Node: `meshPartFile` on `writePartFile(ix, plan.slice(part, [...bodies, ...plan.faces(body)], [body, face]))`.
+  - To find the bad bodies or faces, mesh each one alone in Node: `meshPartFile` on `writePartFile(ix, plan.slice(part, [...bodies, ...plan.faces(body)!], [body, face]))`.
   - A typical bad face is a `PLANE` whose B-spline edges lie clearly further from the plane than the file's `UNCERTAINTY_MEASURE`. That is an error in the file, and the viewer cannot repair it.
 - **SolidWorks convention:** it writes the assembly as `rep_1` of the placing relationship. The transform's direction is therefore decided by which representation belongs to the child.
 

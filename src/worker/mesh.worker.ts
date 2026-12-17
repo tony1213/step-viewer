@@ -14,15 +14,15 @@ self.onmessage = async (ev: MessageEvent<MeshJob>) => {
   const transfer = new Set<ArrayBuffer>();
   try {
     occt ??= occtimportjs({ locateFile: () => wasmUrl });
-    const meshes = meshPartFile(await occt, file, params);
+    const { meshes, faces } = meshPartFile(await occt, file, params);
     if (!meshes.length) occt = null; // probably a full heap, which never shrinks again
     for (const m of meshes) {
       for (const a of [m.position, m.normal, m.index, m.faceRanges, m.faceColors, m.edges]) if (a) transfer.add(a.buffer as ArrayBuffer);
     }
-    reply = { id, meshes };
+    reply = { id, meshes, faces };
   } catch (e) {
     occt = null; // unusable after an abort (e.g. out of memory): the next part gets a fresh instance
-    reply = { id, meshes: [], error: e instanceof Error ? e.message : String(e) };
+    reply = { id, meshes: [], faces: 0, error: e instanceof Error ? e.message : String(e) };
   }
   scope.postMessage(reply, [...transfer]);
 };

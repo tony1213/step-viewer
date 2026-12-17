@@ -8,7 +8,7 @@
  * with the assembly transformations read here (NAUO → CDSR → item-defined transformation).
  * Parts used many times (screws, …) are meshed once.
  * A part that is too big by itself (PIECE_MAX), or that OpenCascade cannot mesh in one go, is cut further
- * into groups of its solids / shells.
+ * into groups of its solids / shells, and a solid or shell that is too big by itself into groups of its faces.
  */
 import { MESH_PARAMS } from './mesh-params';
 import { convertMesh, type PipelineOutput } from './pipeline';
@@ -286,6 +286,32 @@ export interface Body {
   rep: number;
   /** approximate size in the file in bytes */
   size: number;
+  /** for a face of a solid: position of the solid, which a file with only some of its faces turns into a surface model */
+  solid?: number;
+}
+
+/** Solids: ( name, outer [, voids] ) */
+const SOLIDS = new Set(['MANIFOLD_SOLID_BREP', 'BREP_WITH_VOIDS', 'FACETED_BREP']);
+const SHELLS = new Set(['OPEN_SHELL', 'CLOSED_SHELL']);
+/** ( name, *, element, orientation ) around an open or closed shell */
+const ORIENTED_SHELLS = new Set(['ORIENTED_OPEN_SHELL', 'ORIENTED_CLOSED_SHELL']);
+/** entity types of faces and surfaces (a body without any has nothing to triangulate) */
+const SURFACE_TYPE = /(?:^|_)(?:FACE|SURFACE)(?:_|$)|^PLANE$/;
+
+/** The name parameter of a simple instance as written in the file, quotes and escapes included. */
+function rawName(ix: StepIndex, k: number): string {
+  const t = ix.bytes;
+  const end = ix.ends[k];
+  let i = t.indexOf(40, ix.starts[k]) + 1;
+  while (i < end && t[i] <= 32) i++;
+  if (t[i] !== 39) return "''";
+  let j = i + 1;
+  for (; j < end; j++) {
+    if (t[j] !== 39) continue;
+    if (t[j + 1] === 39) j++;
+    else break;
+  }
+  return latin1(t, i, j + 1);
 }
 
 /** Parts above this many bytes are meshed in several pieces (about 35 MB of heap per MB of STEP). */
@@ -390,7 +416,7 @@ class PartCutter {
 
   /** The solids and shells of a part: every item of its representations that is not a placement. */
   bodies(def: StepProductDef): Body[] {
-    const { ix, visited, structure } = this;
+    const { ix, structure } = this;
     const out: Body[] = [];
     const reps = [...def.reps];
     const seen = new Set<number>();
@@ -416,10 +442,16 @@ class PartCutter {
         }
       }
     }
-    // what several bodies share is counted for the first one only
+    this.measure(out);
+    return out;
+  }
+
+  /** Sizes of the items' entity closures; what several items share is counted for the first one only. */
+  private measure(items: Body[]): void {
+    const { ix, visited } = this;
     const touched: number[] = [];
     const refs: number[] = [];
-    for (const body of out) {
+    for (const body of items) {
       refs.push(body.item);
       while (refs.length) {
         const k = ix.find(refs.pop()!);
@@ -431,20 +463,68 @@ class PartCutter {
       }
     }
     for (const k of touched) visited[k] = 0;
+  }
+
+  /**
+   * The faces of a solid or shell body, as items of the shells listing them (with sizes): empty for a body
+   * without faces or surfaces (points, curves), null for one whose faces cannot be cut out (mapped items, …).
+   */
+  faces(body: Body): Body[] | null {
+    const { ix } = this;
+    const k = ix.find(body.item);
+    const type = k < 0 ? '' : typeName(ix, k);
+    let shells: StepValue[];
+    let solid: number | undefined;
+    if (SOLIDS.has(type)) {
+      const a = entityArgs(ix, k); // ( name, outer [, voids] )
+      shells = [a[1], ...list(a[2])];
+      solid = k;
+    } else if (type === 'SHELL_BASED_SURFACE_MODEL') {
+      shells = list(entityArgs(ix, k)[1]); // ( name, shells )
+    } else if (SHELLS.has(type) || ORIENTED_SHELLS.has(type)) {
+      shells = [{ r: body.item }];
+    } else {
+      return k >= 0 && this.hasSurfaces(k) ? null : [];
+    }
+    const out: Body[] = [];
+    for (const v of shells) {
+      const s = this.shell(ref(v));
+      if (s < 0) return null;
+      for (const f of list(entityArgs(ix, s)[1])) {
+        // ( name, faces )
+        const item = ref(f);
+        if (item !== null) out.push({ owner: s, item, rep: s, size: 0, solid });
+      }
+    }
+    this.measure(out);
     return out;
   }
 
-  /** The faces of a solid or shell body, as bodies of their shell; empty when it has fewer than two. */
-  faces(body: Body): Body[] {
+  /** Position of the open or closed shell behind a (possibly oriented) shell, or -1. */
+  private shell(id: number | null): number {
     const { ix } = this;
-    let k = ix.find(body.item);
-    if (k >= 0 && typeName(ix, k) === 'MANIFOLD_SOLID_BREP') k = ix.find(ref(entityArgs(ix, k)[1]) ?? -1); // ( name, outer )
-    if (k < 0 || (typeName(ix, k) !== 'CLOSED_SHELL' && typeName(ix, k) !== 'OPEN_SHELL')) return [];
-    const faces = list(entityArgs(ix, k)[1]) // ( name, faces )
-      .map(ref)
-      .filter((f): f is number => f !== null)
-      .map((item) => ({ owner: k, item, rep: k, size: 0 }));
-    return faces.length > 1 ? faces : [];
+    let k = id === null ? -1 : ix.find(id);
+    if (k >= 0 && ORIENTED_SHELLS.has(typeName(ix, k))) k = ix.find(ref(entityArgs(ix, k)[2]) ?? -1);
+    return k >= 0 && SHELLS.has(typeName(ix, k)) ? k : -1;
+  }
+
+  /** Whether the closure of the statement at `k` holds any face or surface. */
+  private hasSurfaces(k: number): boolean {
+    const { ix, visited } = this;
+    const touched: number[] = [];
+    const refs: number[] = [ix.ids[k]];
+    let found = false;
+    while (refs.length && !found) {
+      const kk = ix.find(refs.pop()!);
+      if (kk < 0 || visited[kk]) continue;
+      visited[kk] = 1;
+      touched.push(kk);
+      const type = typeName(ix, kk);
+      found = type ? SURFACE_TYPE.test(type) : [...entityParts(ix, kk).keys()].some((t) => SURFACE_TYPE.test(t));
+      entityRefs(ix, kk, refs);
+    }
+    for (const kk of touched) visited[kk] = 0;
+    return found;
   }
 
   /** The statements of `owner`s with only the given bodies (or faces) left in their item lists. */
@@ -477,6 +557,16 @@ class PartCutter {
         if (ctx !== null) refs.push(ctx);
       }
       out.set(k, { text: `${text} )`, refs });
+    }
+    // A solid with only some of its faces left is no solid any more, and OpenCascade may drop all of it (for
+    // example when its outer shell has no faces left): write it as a surface model of the shells that keep faces.
+    const solids = new Set<number>();
+    for (const b of all) if (b.solid !== undefined) solids.add(b.solid);
+    const shells = new Set(keep.map((b) => b.owner));
+    for (const k of solids) {
+      const a = entityArgs(ix, k); // ( name, outer [, voids] )
+      const refs = [a[1], ...list(a[2])].map(ref).filter((r): r is number => r !== null && shells.has(this.shell(r)));
+      out.set(k, { text: `#${ix.ids[k]} = SHELL_BASED_SURFACE_MODEL ( ${rawName(ix, k)}, ( ${refs.map((r) => `#${r}`).join(', ')} ) )`, refs });
     }
     return out;
   }
@@ -595,12 +685,14 @@ export interface SplitPlan {
   roots: PlacedNode[];
   instances: number;
   unplaced: number;
+  /** about how many OpenCascade runs the parts take: a big part is meshed in pieces (PIECE_MAX) */
+  pieces: number;
   /** absolute meshing tolerance (mm) matching the whole-file import; 0 = unknown */
   deflection: number;
   /** the solids and shells of a part */
   bodies(part: SplitPart): Body[];
-  /** the faces of a body, when it has several */
-  faces(body: Body): Body[];
+  /** the faces of a body: empty when it has none (points, curves), null when they cannot be cut out */
+  faces(body: Body): Body[] | null;
   /** the file with only some bodies (`keep`, out of `all`) of a part; faces of a kept body can be trimmed the same way */
   slice(part: SplitPart, all: Body[], keep: Body[]): PartFile;
 }
@@ -666,6 +758,7 @@ export function planSplit(structure: StepStructure): SplitPlan {
     roots,
     instances,
     unplaced,
+    pieces: parts.reduce((n, p) => n + Math.max(1, Math.ceil(p.size / PIECE_MAX)), 0),
     deflection,
     bodies: (part) => cutter.bodies(structure.defs.get(part.def)!),
     faces: (body) => cutter.faces(body),
@@ -682,17 +775,29 @@ export interface StepReader {
   ReadStepFile(content: Uint8Array, params: object | null): unknown;
 }
 
+/** What OpenCascade made of a part file. */
+export interface PartMeshes {
+  /** the meshes that have triangles */
+  meshes: MeshData[];
+  /** B-rep faces it returned, including those it could not triangulate */
+  faces: number;
+}
+
 /** Meshes part files, possibly several at once (one OpenCascade instance per slot). */
 export interface Mesher {
   concurrency: number;
-  mesh(slot: number, file: Uint8Array, params: object): Promise<MeshData[]>;
+  mesh(slot: number, file: Uint8Array, params: object): Promise<PartMeshes>;
   dispose?(): void;
 }
 
 /** One part file → meshes with B-rep edges (in part coordinates). */
-export function meshPartFile(reader: StepReader, file: Uint8Array, params: object): MeshData[] {
+export function meshPartFile(reader: StepReader, file: Uint8Array, params: object): PartMeshes {
   const raw = reader.ReadStepFile(file, params) as OcctResult;
-  return raw?.success ? raw.meshes.map(convertMesh).filter((m) => m.index.length > 0) : [];
+  if (!raw?.success) return { meshes: [], faces: 0 };
+  return {
+    meshes: raw.meshes.map(convertMesh).filter((m) => m.index.length > 0),
+    faces: raw.meshes.reduce((n, m) => n + m.brep_faces.length, 0),
+  };
 }
 
 /** Meshes parts one after another in this thread. */
@@ -703,9 +808,9 @@ export function inProcessMesher(createReader: () => Promise<StepReader>, reader?
     async mesh(_slot, file, params) {
       current ??= createReader();
       try {
-        const meshes = meshPartFile(await current, file, params);
-        if (!meshes.length) current = null; // probably a full heap
-        return meshes;
+        const out = meshPartFile(await current, file, params);
+        if (!out.meshes.length) current = null; // probably a full heap
+        return out;
       } catch (e) {
         current = null; // the WASM instance is unusable after an abort (e.g. out of memory)
         throw e;
@@ -780,12 +885,18 @@ export async function importSplit(structure: StepStructure, plan: SplitPlan, mes
   const failedParts = new Set<number>();
   const incompleteParts = new Set<number>();
   const totalSize = plan.parts.reduce((s, p) => s + p.size, 0) || 1;
-  // parts too big for one OpenCascade run are meshed as several groups of bodies
+  // parts too big for one OpenCascade run are meshed as several groups of bodies, bodies too big as groups of faces
   const allBodies = new Map<number, Body[]>();
   const bodiesOf = (i: number): Body[] => {
     let bodies = allBodies.get(i);
     if (!bodies) allBodies.set(i, (bodies = plan.bodies(plan.parts[i])));
     return bodies;
+  };
+  const allFaces = new Map<Body, Body[] | null>();
+  const facesOf = (body: Body): Body[] | null => {
+    let faces = allFaces.get(body);
+    if (faces === undefined) allFaces.set(body, (faces = plan.faces(body)));
+    return faces;
   };
   interface Job {
     part: number;
@@ -793,23 +904,44 @@ export async function importSplit(structure: StepStructure, plan: SplitPlan, mes
     piece: number;
     /** null = the whole part */
     keep: Body[] | null;
+    /** some faces of the single body in `keep` */
+    faces: Body[] | null;
     size: number;
   }
   const queue: Job[] = [];
   const pieces = plan.parts.map((part, i): MeshData[][] => {
     const groups: Job[] = [];
+    const group = (keep: Body[], faces: Body[] | null, size: number): Job => {
+      const g = { part: i, piece: groups.length, keep, faces, size };
+      groups.push(g);
+      return g;
+    };
     if (part.size > PIECE_MAX) {
       for (const body of bodiesOf(i)) {
+        // a body this big is meshed as groups of its faces, the way a big part is meshed as groups of bodies
+        const faces = body.size > PIECE_MAX ? facesOf(body) : null;
+        if (faces && faces.length > 1) {
+          let g: Job | null = null;
+          for (const face of faces) {
+            if (g && g.size + face.size <= PIECE_MAX) {
+              g.faces!.push(face);
+              g.size += face.size;
+            } else {
+              g = group([body], [face], face.size);
+            }
+          }
+          continue;
+        }
         const g = groups[groups.length - 1];
-        if (g && g.size + body.size <= PIECE_MAX) {
+        if (g && !g.faces && g.size + body.size <= PIECE_MAX) {
           g.keep!.push(body);
           g.size += body.size;
         } else {
-          groups.push({ part: i, piece: groups.length, keep: [body], size: body.size });
+          group([body], null, body.size);
         }
       }
     }
-    if (groups.length < 2) groups.splice(0, groups.length, { part: i, piece: 0, keep: null, size: part.size });
+    if (groups.length < 2) groups.splice(0, groups.length, { part: i, piece: 0, keep: null, faces: null, size: part.size });
     queue.push(...groups);
     return groups.map(() => []);
   });
@@ -822,12 +954,12 @@ export async function importSplit(structure: StepStructure, plan: SplitPlan, mes
   const t0 = performance.now();
   /** retries per part after a failure (halving bodies, then faces), so a badly broken part cannot take forever */
   const retries = plan.parts.map(() => MAX_RETRIES);
-  const tryMesh = async (slot: number, i: number, file: PartFile): Promise<MeshData[]> => {
+  const tryMesh = async (slot: number, i: number, file: PartFile): Promise<PartMeshes> => {
     try {
       return await mesher.mesh(slot, writePartFile(ix, file), params);
     } catch (e) {
       console.warn(`零件「${plan.parts[i].name}」解析失败`, e);
-      return [];
+      return { meshes: [], faces: 0 };
     }
   };
   /**
@@ -836,10 +968,14 @@ export async function importSplit(structure: StepStructure, plan: SplitPlan, mes
    */
   const meshBodies = async (slot: number, i: number, keep: Body[] | null): Promise<MeshData[]> => {
     const part = plan.parts[i];
-    const meshes = await tryMesh(slot, i, keep ? plan.slice(part, bodiesOf(i), keep) : part);
+    const { meshes } = await tryMesh(slot, i, keep ? plan.slice(part, bodiesOf(i), keep) : part);
     if (meshes.length) return meshes;
     const bodies = keep ?? bodiesOf(i);
-    if (bodies.length === 1) return meshFaces(slot, i, bodies[0], plan.faces(bodies[0]), null);
+    if (bodies.length === 1) {
+      const faces = facesOf(bodies[0]);
+      if (faces?.length === 0) return []; // points and curves only: nothing to triangulate, nothing missing
+      if (faces) return meshFaces(slot, i, bodies[0], faces, null);
+    }
     if (bodies.length < 2 || (retries[i] -= 2) < 0) {
       incompleteParts.add(i);
       return [];
@@ -848,18 +984,20 @@ export async function importSplit(structure: StepStructure, plan: SplitPlan, mes
     const first = await meshBodies(slot, i, bodies.slice(0, half));
     return first.concat(await meshBodies(slot, i, bodies.slice(half)));
   };
-  /** The same within one body: a face whose edges do not lie on its surface leaves the whole body empty. */
+  /**
+   * The same within one body: a face whose edges do not lie on its surface leaves the whole body empty,
+   * and can leave good faces out of the result as well.
+   */
   const meshFaces = async (slot: number, i: number, body: Body, faces: Body[], keep: Body[] | null): Promise<MeshData[]> => {
     const subset = keep ?? faces;
     let meshes: MeshData[] = [];
     if (keep) {
-      meshes = await tryMesh(slot, i, plan.slice(plan.parts[i], [...bodiesOf(i), ...faces], [body, ...keep]));
-      // a bad face can also take some good ones with it
-      if (meshes.reduce((n, m) => n + m.faceRanges.length / 2, 0) >= subset.length) return meshes;
-      if (subset.length === 1) {
-        incompleteParts.add(i);
-        return meshes;
-      }
+      const out = await tryMesh(slot, i, plan.slice(plan.parts[i], [...bodiesOf(i), ...faces], [body, ...keep]));
+      meshes = out.meshes;
+      // Faces returned without triangles count as returned: they fail alone too, isolating each one would take
+      // dozens of runs, and a whole-body read leaves them out the same way. (OpenCascade can return more faces
+      // than the file holds: it splits some while healing.)
+      if (meshes.length && out.faces >= subset.length) return meshes;
     }
     if (subset.length < 2 || (retries[i] -= 2) < 0) {
       incompleteParts.add(i);
@@ -871,8 +1009,8 @@ export async function importSplit(structure: StepStructure, plan: SplitPlan, mes
   };
   const run = async (slot: number) => {
     while (next < queue.length) {
-      const { part: i, piece, keep, size } = queue[next++];
-      pieces[i][piece] = await meshBodies(slot, i, keep);
+      const { part: i, piece, keep, faces, size } = queue[next++];
+      pieces[i][piece] = faces ? await meshFaces(slot, i, keep![0], facesOf(keep![0])!, faces) : await meshBodies(slot, i, keep);
       if (--pending[i] === 0) {
         done++;
         if (pieces[i].every((p) => !p.length)) failedParts.add(i);

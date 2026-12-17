@@ -35,5 +35,7 @@ export interface MeshJob {
 export interface MeshReply {
   id: number;
   meshes: MeshData[];
+  /** B-rep faces OpenCascade returned, including those it could not triangulate */
+  faces: number;
   error?: string;
 }
