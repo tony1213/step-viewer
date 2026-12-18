@@ -36,13 +36,11 @@ STEP_SAMPLE_LARGE=/path/big.STEP npm test   # part-by-part import of a file too 
 - `?debug` exposes `window.stepViewer` (the App) and `window.stepViewerPick(x, y)` for browser automation.
 - `?split=1` forces part-by-part reading; `?split=0` disables it.
 
-Measure parse speed in headless Chrome. A tab with a debugger attached (for example Claude in Chrome) runs WASM about 5× slower, because the debugger disables tier-up.
-
-**Checking a load in a real browser:**
+**Checking a load in a real browser** (also the way to measure parse speed):
 - Run `npm run build`, then `vite preview` on a port other than 5280.
 - Open the page with `?debug` in headless Chrome. Hand the file to `#file-input` with the CDP command `DOM.setFileInputFiles`; this is the same path as the 打开文件 button.
-- `window.stepViewer.model` is set once the load has finished. Errors appear in `#toast`.
-- Attach CDP to the page only, without enabling `Debugger`, or WASM runs about 5× slower.
+- `window.stepViewer.model` is set once the load has finished; its `stats` hold the timings, triangle count, `hierarchy` and `split` outcome. Errors appear in `#toast`.
+- Attach CDP to the page only, without enabling `Debugger`. A debugger disables WASM tier-up, so a tab with one attached (for example Claude in Chrome) parses about 5× slower.
 
 ## Deployment
 
@@ -64,6 +62,7 @@ Measure parse speed in headless Chrome. A tab with a debugger attached (for exam
 3. **`src/worker/occt.worker.ts`** loads OpenCascade and parses the STEP product structure itself (`core/step-structure.ts`). It then reads the whole file, or goes part by part (see below).
    - The result is an `ImportResult` (`core/types.ts`): `MeshData[]`, a `SceneNode` tree and stats.
    - Its typed-array buffers are transferred to the main thread, not copied.
+   - occt-import-js ships no types: `src/types/occt-import-js.d.ts` declares the module, and `OcctResult` (`core/types.ts`) the shape of what it returns.
 4. **`src/viewer/model.ts` (`Model`)** turns the tree into three.js groups, display modes and section caps.
    - `Viewer` owns the renderer, both cameras, the controls and the up axis.
    - Left-drag rotation is `Viewer`'s own (`src/viewer/orbit.ts`): free rotation about the model point under the press (`viewer.pivotAt`, which `App` answers with `pick`), else about the orbit target. OrbitControls only pans and zooms (`enableRotate = false`).
@@ -122,7 +121,6 @@ OpenCascade's WASM heap is capped at 2 GB, and it needs roughly 35 MB of heap pe
   - Each occurrence is then placed via NAUO → CDSR → representation relationship → `ITEM_DEFINED_TRANSFORMATION`, with unit conversion such as inches to mm.
 - **Files up to 60 MB (`WHOLE_MAX`)** are read whole instead if any occurrence's placement cannot be read, unless `?split=1` forced the split.
 - **A whole-file read that yields 0 triangles** is retried part by part, unless `?split=0`.
-- **Never turn a whole STEP file into one string:** V8 strings end at about 537 million characters, and files can be larger. `StepIndex` holds bytes; `latin1` decodes single statements.
 - **Memory:** a `mesh.worker` meshing one group (at most 20 MB of STEP) needs up to about 1.3 GB of WebAssembly heap. Loading a 600 MB file takes Chrome to about 8 GB in total, so machines with little memory may not manage it.
 - **Finding missing faces:** OpenCascade fails silently. A file can come back without any triangles, or single faces inside a mesh can have empty ranges.
   - To find the bad bodies or faces, mesh each one alone in Node: `meshPartFile` on `writePartFile(ix, plan.slice(part, [...bodies, ...plan.faces(body)!], [body, face]))`.
@@ -131,11 +129,12 @@ OpenCascade's WASM heap is capped at 2 GB, and it needs roughly 35 MB of heap pe
 
 ### Tests
 
-- **Synthetic unit tests:** most of `tests/*.test.ts` covers `src/core` with synthetic data. `tests/step-split.test.ts` builds STEP text with a small in-file builder. `tests/remote.test.ts` downloads from a local `node:http` server.
+- **Synthetic unit tests:** most of `tests/*.test.ts` covers `src/core` with synthetic data. `tests/remote.test.ts` downloads from a local `node:http` server.
+  - `tests/step-split.test.ts` builds STEP text with a small in-file builder (`StepFile`). It stands in for OpenCascade with stub `ReadStepFile` readers that answer by the names written into each part file, so the grouping and halving logic runs without WASM.
 - **Real-file tests:** `tests/sample.test.ts` runs OpenCascade in Node on the files named by `STEP_SAMPLE` / `STEP_SAMPLE_LARGE`.
   - The reference assembly is `升降机构组件-V1.STEP`. For it, the test asserts a face with SolidWorks' measured area 41759.59 mm² and perimeter 899.38 mm.
   - It also checks that part-by-part placement matches the whole-file read within 0.5 mm.
-  - Re-run these after changing geometry, edges, tessellation or STEP parsing.
+  - Re-run these after changing geometry, edges, tessellation or STEP parsing, and after upgrading occt-import-js: the tree rebuild depends on the order in which it emits meshes.
 
 ## Conventions
 
