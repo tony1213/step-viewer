@@ -45,6 +45,9 @@ interface CameraAnimation {
 
 const FOV = 35;
 
+/** Device pixels drawn per CSS pixel; above 2 the gain is no longer visible. */
+const pixelRatio = () => Math.min(window.devicePixelRatio, 2);
+
 export class Viewer {
   readonly renderer: THREE.WebGLRenderer;
   readonly scene = new THREE.Scene();
@@ -74,7 +77,7 @@ export class Viewer {
 
   constructor(readonly container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setPixelRatio(pixelRatio());
     this.renderer.localClippingEnabled = true;
     this.renderer.setClearColor(0x000000, 0);
     container.appendChild(this.renderer.domElement);
@@ -115,6 +118,12 @@ export class Viewer {
   }
 
   private readonly loop = (time: number) => {
+    // browser zoom, or a window moved to a monitor with another scale; the container may keep its size
+    const ratio = pixelRatio();
+    if (ratio !== this.renderer.getPixelRatio()) {
+      this.renderer.setPixelRatio(ratio);
+      this.dirty = true;
+    }
     if (this.anim) this.stepAnimation(time);
     if (!this.dirty) return;
     this.dirty = false;
