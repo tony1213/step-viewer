@@ -90,8 +90,7 @@ STEP_SAMPLE_LARGE=/path/big.STEP npm test   # part-by-part import of a file too 
   - The same pass sets `MeshData.closed` (every edge shared by exactly two faces). Section caps and single-sided materials are used only for closed meshes.
   - `MAX_ARC_STEP` is derived from `MESH_PARAMS.angularDeflection` (`core/mesh-params.ts`). Changing the triangulation parameters therefore also changes circle detection, and the arc correction in `faceMetrics` that makes face areas and perimeters match SolidWorks.
 - **A coarse mesh shows up as lumpy shading.** The vertex normals come from the triangles, not from the surface.
-  - Lumpy freeform faces therefore call for a finer `linearDeflection`. A finer `angularDeflection` mostly adds triangles to small fillets, and smoothing normals across faces hardly helps.
-  - occt-import-js averages the triangle normals by area. That leaves streaks where OpenCascade fills gently curved faces with needle-like triangles, so `convertMesh` replaces them (`refineNormals` in `core/normals.ts`).
+  - `MESH_PARAMS.linearDeflection` and `refineNormals` (`core/normals.ts`, called by `convertMesh`) decide how smooth freeform faces look. Read the [case study](#case-study-rough-shading-on-curved-surfaces) at the end of this file before changing either.
   - OpenCascade makes no edge segment shorter than about a tenth of the linear deflection. A far too coarse one therefore also turns small holes into hexagons, which are no longer detected as circles.
 - **The assembly tree is rebuilt from the STEP file.** occt-import-js flattens everything below the first assembly level.
   - `core/step-structure.ts` reads the product structure (NAUO links) and predicts the order in which OpenCascade emits meshes.
@@ -121,7 +120,7 @@ OpenCascade's WASM heap is capped at 2 GB, and it needs roughly 35 MB of heap pe
     - Faces returned without triangles count as returned. They fail alone too, and isolating each one costs dozens of runs; a whole-file read leaves them out the same way.
   - **Slicing a solid:** a file with only some faces of a solid writes the solid as a `SHELL_BASED_SURFACE_MODEL` of the shells that keep faces. Left as a solid, OpenCascade can drop all of it, for example when only faces of a void are kept.
   - **Limits:** `MAX_RETRIES` caps the OpenCascade runs per part. Parts that still lack bodies or faces are listed in `stats.split.incomplete`.
-  - The part bounds come from B-rep vertices only (`VERTEX_POINT`, and `POLY_LOOP` for faceted solids). Other points can lie far off the part (origins of planes and lines by metres or more, control points beyond the trimmed faces) and would make the deflection several times too coarse.
+  - The part bounds come from B-rep vertices only (`VERTEX_POINT`, and `POLY_LOOP` for faceted solids). Any other point can lie far off the part and make the deflection several times too coarse (see the [case study](#case-study-rough-shading-on-curved-surfaces)).
   - Each occurrence is then placed via NAUO → CDSR → representation relationship → `ITEM_DEFINED_TRANSFORMATION`, with unit conversion such as inches to mm.
 - **Files up to 60 MB (`WHOLE_MAX`)** are read whole instead if any occurrence's placement cannot be read, unless `?split=1` forced the split.
 - **A whole-file read that yields 0 triangles** is retried part by part, unless `?split=0`.
@@ -145,3 +144,28 @@ OpenCascade's WASM heap is capped at 2 GB, and it needs roughly 35 MB of heap pe
 - Commit messages: `feat: …`, `fix: …`, `ci: …`, `docs: …`, with the description in Chinese.
 - Dev and preview servers bind to 127.0.0.1:5280 only.
 - Warnings about parts without meshes (未能生成网格 / 显示不完整) exist twice: as a toast in `src/main.ts` and in the model panel in `src/ui/info-panel.ts`. Change both.
+
+## Case study: rough shading on curved surfaces
+
+Written for other projects as well: it applies to any viewer that shows CAD surfaces as triangles, above all with OpenCascade. Names in brackets are where this repo solves it.
+
+**Symptom:** in an 827 MB STEP assembly 1.4 m tall, the freeform covers of a robot arm (45–75 mm wide) showed irregular triangular patches of light and dark, and edges of inner parts came through the covers. Flat and cylindrical parts looked right. The file, the GPU and the lighting were fine; there were three separate causes:
+
+| What you see | Cause | Fix |
+|---|---|---|
+| Lumpy patches; inner parts come through, as the mesh is up to 2.6 mm off the surface | The linear deflection (chord tolerance) is a fraction of the bounding box, and the box was far too big: 4.67 mm instead of 1.03 mm | Build the box only from points that lie on the part: `VERTEX_POINT`, and `POLY_LOOP` for faceted solids (`PartCutter` in `core/step-split.ts`) |
+| Still lumpy with the right box | occt-import-js's default of 0.001 × the average box edge is about 1 mm here, too coarse for a cover 5 cm wide | 0.0003 × the average box edge, 0.3 mm here (`core/mesh-params.ts`) |
+| Fine streaks on gently curved areas, left over after refining the mesh | Vertex normals averaged by triangle area. OpenCascade fills such areas with needle-like triangles whose normals are far off | Per vertex, sum the cross products a × b of each triangle's two edges there, not normalised, each divided by \|a\|² \|b\|² (N. Max, 1999). Leave out triangles that face away from the average (`refineNormals` in `core/normals.ts`) |
+
+- **Why the box was too big:** many `CARTESIAN_POINT`s of a STEP file are not on the part: origins of planes and cylinders (up to 6.2 m away here), anchors of `LINE`s, and spline control points. Other assemblies came out 2.8 to 5.3 times too coarse for the same reason.
+- **Result on the worst cover:** pixels more than 3 of 255 brightness levels off a very fine mesh fell from 10.1 % (4.67 mm) to 6.1 % (1.03 mm) and 0.8 % (0.3 mm). The new normals then cut the streaks from 17 levels to 1.
+- **Cost:** 2.2 → 3.6 million triangles here, with the same load time and rotation speed: reading the STEP file dominates the load, and the 11,000 draw calls dominate each frame. The finer ratio alone usually adds 10–20 % triangles, up to 100 % for cable harnesses.
+- **What did not help:**
+  - A finer angular deflection: 50–70 % more triangles on the covers, no visible gain.
+  - Smoothing the normals, also across tangent faces.
+  - Weighting triangles by their shape, capping the correction, or leaving out every triangle more than 60° off the average. Streaks remained each time, because the needles only cancel out together.
+- **How to check:**
+  - Compare the tolerance in use with the one that follows from the size of the finished mesh. Comparing positions alone misses the error, because a coarse mesh is still in the right place.
+  - Render the same view with a much finer mesh and compare the brightness.
+  - Compare rotation speed by switching the variants within one page; separate loads differ by up to 40 %.
+- **Not every oddity is a rendering fault.** Two small bars sticking out of a cover and a screw floating beside the arm remained, and both are real: the bars stick out by 7 mm, over 20 times the tolerance, and the STEP file itself places the screw there. Check this before changing the viewer.
