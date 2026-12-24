@@ -91,6 +91,7 @@ STEP_SAMPLE_LARGE=/path/big.STEP npm test   # part-by-part import of a file too 
   - `MAX_ARC_STEP` is derived from `MESH_PARAMS.angularDeflection` (`core/mesh-params.ts`). Changing the triangulation parameters therefore also changes circle detection, and the arc correction in `faceMetrics` that makes face areas and perimeters match SolidWorks.
 - **A coarse mesh shows up as lumpy shading.** The vertex normals come from the triangles, not from the surface.
   - Lumpy freeform faces therefore call for a finer `linearDeflection`. A finer `angularDeflection` mostly adds triangles to small fillets, and smoothing normals across faces hardly helps.
+  - occt-import-js averages the triangle normals by area. That leaves streaks where OpenCascade fills gently curved faces with needle-like triangles, so `convertMesh` replaces them (`refineNormals` in `core/normals.ts`).
   - OpenCascade makes no edge segment shorter than about a tenth of the linear deflection. A far too coarse one therefore also turns small holes into hexagons, which are no longer detected as circles.
 - **The assembly tree is rebuilt from the STEP file.** occt-import-js flattens everything below the first assembly level.
   - `core/step-structure.ts` reads the product structure (NAUO links) and predicts the order in which OpenCascade emits meshes.

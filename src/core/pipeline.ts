@@ -1,5 +1,6 @@
 import { extractEdges } from './edges';
 export { MESH_PARAMS } from './mesh-params';
+import { refineNormals } from './normals';
 import { buildSceneTree, type StepStructure } from './step-structure';
 import type { ImportResult, MeshData, ModelFormat, OcctMesh, OcctResult } from './types';
 
@@ -8,6 +9,7 @@ export function convertMesh(m: OcctMesh): MeshData {
   const position = Float32Array.from(m.attributes.position.array);
   const normal = m.attributes.normal ? Float32Array.from(m.attributes.normal.array) : null;
   const index = Uint32Array.from(m.index.array);
+  if (normal?.length === position.length) refineNormals(position, index, normal);
   // Faces OpenCascade could not triangulate come back as first..first-1 (last = -1 for a mesh without
   // any triangles, which would wrap to 2^32-1 in a Uint32Array). Keep only faces that own triangles.
   const triangleCount = index.length / 3;
