@@ -11,7 +11,7 @@ import { basename } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { faceArea, faceBoundary, faceMetrics, vertexDegrees } from '../src/core/geom';
 import { MESH_PARAMS, processOcctResult } from '../src/core/pipeline';
-import { importSplit, inProcessMesher, planSplit, type StepReader } from '../src/core/step-split';
+import { importSplit, inProcessMesher, planSplit, type SplitPlan, type StepReader } from '../src/core/step-split';
 import { parseStepStructure, type StepStructure } from '../src/core/step-structure';
 import type { ImportResult, OcctResult, SceneNode } from '../src/core/types';
 
@@ -20,22 +20,25 @@ const large = process.env.STEP_SAMPLE_LARGE;
 const require = createRequire(import.meta.url);
 const occtimportjs = require('occt-import-js') as () => Promise<StepReader>;
 
+const emptyBox = () => [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+
+function grow(box: number[], position: Float32Array): void {
+  for (let i = 0; i < position.length; i += 3) {
+    for (let c = 0; c < 3; c++) {
+      box[c] = Math.min(box[c], position[i + c]);
+      box[c + 3] = Math.max(box[c + 3], position[i + c]);
+    }
+  }
+}
+
 /** bounding box of every tree node's own meshes, keyed by its path (repeated names numbered) */
 function nodeBoxes(result: ImportResult): Map<string, number[]> {
   const out = new Map<string, number[]>();
   const walk = (n: SceneNode, path: string) => {
     let key = `${path}/${n.name}`;
     for (let i = 2; out.has(key); i++) key = `${path}/${n.name}#${i}`;
-    const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-    for (const mi of n.meshes) {
-      const p = result.meshes[mi].position;
-      for (let i = 0; i < p.length; i += 3) {
-        for (let c = 0; c < 3; c++) {
-          b[c] = Math.min(b[c], p[i + c]);
-          b[c + 3] = Math.max(b[c + 3], p[i + c]);
-        }
-      }
-    }
+    const b = emptyBox();
+    for (const mi of n.meshes) grow(b, result.meshes[mi].position);
     out.set(key, b);
     n.children.forEach((c) => walk(c, key));
   };
@@ -43,9 +46,19 @@ function nodeBoxes(result: ImportResult): Map<string, number[]> {
   return out;
 }
 
-async function splitImport(structure: StepStructure): Promise<ImportResult> {
+async function splitImport(structure: StepStructure): Promise<{ plan: SplitPlan; result: ImportResult }> {
   const plan = planSplit(structure);
-  return (await importSplit(structure, plan, inProcessMesher(occtimportjs))).result;
+  return { plan, result: (await importSplit(structure, plan, inProcessMesher(occtimportjs))).result };
+}
+
+/**
+ * The planned tolerance relative to the one that fits the real size of the model (1 = equal). Points far off the
+ * parts in their bounds once made it 3 to 5 times too coarse, which none of the position checks noticed.
+ */
+function relativeTolerance(plan: SplitPlan, result: ImportResult): number {
+  const b = emptyBox();
+  for (const m of result.meshes) grow(b, m.position);
+  return plan.deflection / ((MESH_PARAMS.linearDeflection * (b[3] - b[0] + b[4] - b[1] + b[5] - b[2])) / 3);
 }
 
 describe.skipIf(!sample)('real STEP file', () => {
@@ -120,11 +133,19 @@ describe.skipIf(!sample)('real STEP file', () => {
   it('gives the same model when read part by part', async () => {
     expect(whole).not.toBeNull();
     const t = performance.now();
-    const split = await splitImport(whole!.structure);
-    console.log(`[sample] part by part: ${(performance.now() - t).toFixed(0)} ms, ${split.stats.split!.parts} parts, ${split.stats.triangles} triangles`);
+    const { plan, result: split } = await splitImport(whole!.structure);
+    const tolerance = relativeTolerance(plan, split);
+    const triangles = split.stats.triangles / whole!.result.stats.triangles;
+    console.log(
+      `[sample] part by part: ${(performance.now() - t).toFixed(0)} ms, ${split.stats.split!.parts} parts, ${split.stats.triangles} triangles ` +
+        `(× ${triangles.toFixed(3)}), tolerance ${plan.deflection.toFixed(3)} mm (× ${tolerance.toFixed(2)} of the model's size)`,
+    );
     expect(split.stats.split!.failed).toEqual([]);
     expect(split.stats.split!.unplaced).toBe(0);
     expect(split.meshes.length).toBe(whole!.result.meshes.length);
+    // not coarser (finer is fine: the vertices of a turned part span less than the part)
+    expect(tolerance).toBeLessThan(1.25);
+    expect(triangles).toBeGreaterThan(0.95);
     // every occurrence lands where OpenCascade put it (differences = tessellation only)
     const a = nodeBoxes(whole!.result);
     const b = nodeBoxes(split);
@@ -133,6 +154,7 @@ describe.skipIf(!sample)('real STEP file', () => {
     for (const [key, box] of a) if (Number.isFinite(box[0])) worst = Math.max(worst, ...box.map((v, i) => Math.abs(v - b.get(key)![i])));
     expect(worst).toBeLessThan(0.5);
     if (basename(sample!).includes('升降机构组件')) {
+      expect(triangles).toBeLessThan(1.05);
       const found = split.meshes.some((m) => {
         const degrees = vertexDegrees(m.edges);
         for (let f = 0; f < m.faceRanges.length / 2; f++) {
@@ -150,11 +172,16 @@ describe.skipIf(!large)('large STEP file (part by part)', () => {
   it('meshes every part within the 2 GB WebAssembly heap', async () => {
     const t = performance.now();
     const structure = parseStepStructure(new Uint8Array(readFileSync(large!)));
-    const result = await splitImport(structure);
+    const { plan, result } = await splitImport(structure);
     const s = result.stats.split!;
-    console.log(`[large] ${basename(large!)}: ${(performance.now() - t).toFixed(0)} ms, ${s.parts} parts, ${s.instances} occurrences, ${result.stats.triangles} triangles`);
+    const tolerance = relativeTolerance(plan, result);
+    console.log(
+      `[large] ${basename(large!)}: ${(performance.now() - t).toFixed(0)} ms, ${s.parts} parts, ${s.instances} occurrences, ${result.stats.triangles} triangles, ` +
+        `tolerance ${plan.deflection.toFixed(3)} mm (× ${tolerance.toFixed(2)} of the model's size)`,
+    );
     expect(s.failed).toEqual([]);
     expect(s.unplaced).toBe(0);
     expect(result.stats.triangles).toBeGreaterThan(0);
+    expect(tolerance).toBeLessThan(1.25);
   }, 900_000);
 });

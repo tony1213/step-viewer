@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { MESH_PARAMS } from '../src/core/mesh-params';
 import { importSplit, inProcessMesher, invert, multiply, planSplit, transformPoint, writePartFile, type Mat, type StepReader } from '../src/core/step-split';
 import { entityParts, entityRefs, parseStepStructure } from '../src/core/step-structure';
 import type { OcctResult } from '../src/core/types';
@@ -71,6 +72,12 @@ class StepFile {
       styled = this.add(`STYLED_ITEM ( 'colour', ( #${style} ), #${solid} )`);
     }
     return { ...prod, solid, styled };
+  }
+
+  /** makes `item` (a solid or surface model) the geometry of `prod` */
+  shape(prod: { sr: number; origin: number; ctx: number }, type: string, item: number): void {
+    const rep = this.add(`${type} ( '', ( #${item}, #${prod.origin} ), #${prod.ctx} )`);
+    this.add(`SHAPE_REPRESENTATION_RELATIONSHIP ( 'NONE', 'NONE', #${prod.sr}, #${rep} )`);
   }
 
   /** child placed at `at` (rotated so its x axis points along `x`) */
@@ -192,6 +199,73 @@ describe('planSplit', () => {
   });
 });
 
+describe('part bounds and meshing tolerance', () => {
+  const f = new StepFile();
+  const refs = (ids: number[]) => ids.map((id) => `#${id}`).join(', ');
+  const point = (at: number[]) => f.add(`CARTESIAN_POINT ( 'NONE', ( ${at.map((v) => v.toFixed(1)).join(', ')} ) )`);
+
+  // construction geometry as CAD systems write it: anywhere on the infinite line or plane, and beyond the trimmed face
+  const cover = f.product('COVER', f.mm);
+  const [v1, v2] = [[10, 20, 30], [50, 260, 90]].map((at) => f.add(`VERTEX_POINT ( 'NONE', #${point(at)} )`));
+  const line = f.add(`LINE ( 'NONE', #${point([499000, 0, 0])}, #1 )`);
+  const edge = f.add(`EDGE_CURVE ( 'NONE', #${v1}, #${v2}, #${line}, .T. )`);
+  const plane = f.add(`PLANE ( 'NONE', #${f.placement([0, -6200, 0])} )`);
+  const net = [[[0, 0, 0], [0, 0, 400]], [[90, 0, 0], [90, 0, 400]]].map((row) => `( ${refs(row.map(point))} )`).join(', ');
+  const spline = f.add(
+    `B_SPLINE_SURFACE_WITH_KNOTS ( 'NONE', 1, 1, ( ${net} ), .UNSPECIFIED., .F., .F., .F., ( 2, 2 ), ( 2, 2 ), ( 0.0, 1.0 ), ( 0.0, 1.0 ), .UNSPECIFIED. )`,
+  );
+  const faces = [plane, spline].map((surface) => f.add(`ADVANCED_FACE ( 'NONE', ( #${edge} ), #${surface}, .T. )`));
+  const coverShell = f.add(`CLOSED_SHELL ( 'NONE', ( ${refs(faces)} ) )`);
+  f.shape(cover, 'ADVANCED_BREP_SHAPE_REPRESENTATION', f.add(`MANIFOLD_SOLID_BREP ( 'NONE', #${coverShell} )`));
+
+  // a faceted solid has no vertices: its loops list the points themselves
+  const block = f.product('BLOCK', f.mm);
+  const loop = f.add(`POLY_LOOP ( 'NONE', ( ${refs([[0, 0, 0], [30, 0, 0], [30, 20, 10]].map(point))} ) )`);
+  const blockShell = f.add(`CLOSED_SHELL ( 'NONE', ( #${f.add(`FACE_SURFACE ( 'NONE', ( #${loop} ), #${plane}, .T. )`)} ) )`);
+  f.shape(block, 'FACETED_BREP_SHAPE_REPRESENTATION', f.add(`FACETED_BREP ( 'NONE', #${blockShell} )`));
+
+  const top = f.product('TOP', f.mm);
+  f.use(top, cover, [0, 0, 0]);
+  f.use(top, block, [1000, 0, 0]);
+  const plan = planSplit(parseStepStructure(f.bytes()));
+
+  it('takes the bounds from B-rep vertices, not from line anchors, placements or control points', () => {
+    expect([...plan.parts[0].box!]).toEqual([10, 20, 30, 50, 260, 90]);
+  });
+
+  it('takes the bounds of faceted solids from their loops', () => {
+    expect([...plan.parts[1].box!]).toEqual([0, 0, 0, 30, 20, 10]);
+  });
+
+  it('derives the tolerance from the size of the whole model', () => {
+    expect(plan.deflection).toBeCloseTo((MESH_PARAMS.linearDeflection * (1020 + 260 + 90)) / 3, 9);
+  });
+
+  it('leaves the tolerance to OpenCascade when no part has vertices', async () => {
+    const g = new StepFile();
+    const ball = g.product('BALL', g.mm);
+    const sphere = g.add(`SPHERICAL_SURFACE ( 'NONE', #${g.placement([0, 0, 0])}, 5.0 )`);
+    const shell = g.add(`CLOSED_SHELL ( 'NONE', ( #${g.add(`ADVANCED_FACE ( 'NONE', ( ), #${sphere}, .T. )`)} ) )`);
+    g.shape(ball, 'ADVANCED_BREP_SHAPE_REPRESENTATION', g.add(`MANIFOLD_SOLID_BREP ( 'NONE', #${shell} )`));
+    const structure = parseStepStructure(g.bytes());
+    const plan = planSplit(structure);
+    expect(plan.parts[0].box).toBeNull();
+    const used: (object | null)[] = [];
+    const reader: StepReader = {
+      ReadStepFile: (_bytes, params): OcctResult => {
+        used.push(params);
+        return {
+          success: true,
+          root: { name: '', meshes: [0], children: [] },
+          meshes: [{ name: 'BALL', attributes: { position: { array: [0, 0, 0, 5, 0, 0, 0, 5, 0] } }, index: { array: [0, 1, 2] }, brep_faces: [{ first: 0, last: 0, color: null }] }],
+        };
+      },
+    };
+    await importSplit(structure, plan, inProcessMesher(async () => reader));
+    expect(used).toEqual([{ ...MESH_PARAMS }]);
+  });
+});
+
 describe('a part OpenCascade cannot mesh in one go', () => {
   const f = new StepFile();
   const prod = f.product('BOARD', f.mm);
@@ -199,17 +273,12 @@ describe('a part OpenCascade cannot mesh in one go', () => {
     f.add(`OPEN_SHELL ( '${name}', ( #${f.add(`VERTEX_POINT ( 'NONE', #${f.add(`CARTESIAN_POINT ( 'NONE', ( ${x}.0, 5.0, 0.0 ) )`)} )`)} ) )`);
   const model = f.add(`SHELL_BASED_SURFACE_MODEL ( 'NONE', ( #${shell('S1', 1)}, #${shell('S2', 2)}, #${shell('BAD', 3)} ) )`);
   const solid = f.add(`MANIFOLD_SOLID_BREP ( 'SOLID', #${shell('S4', 4)} )`);
-  // a construction line anchored far away
-  const far = f.add(`LINE ( 'NONE', #${f.add(`CARTESIAN_POINT ( 'NONE', ( 499000.0, 0.0, 0.0 ) )`)}, #1 )`);
-  const rep = f.add(`MANIFOLD_SURFACE_SHAPE_REPRESENTATION ( '', ( #${model}, #${solid}, #${far}, #${prod.origin} ), #${f.mm} )`);
+  const line = f.add(`LINE ( 'NONE', #${f.add(`CARTESIAN_POINT ( 'NONE', ( 0.0, 0.0, 0.0 ) )`)}, #1 )`);
+  const rep = f.add(`MANIFOLD_SURFACE_SHAPE_REPRESENTATION ( '', ( #${model}, #${solid}, #${line}, #${prod.origin} ), #${f.mm} )`);
   f.add(`SHAPE_REPRESENTATION_RELATIONSHIP ( 'NONE', 'NONE', #${prod.sr}, #${rep} )`);
   const structure = parseStepStructure(f.bytes());
   const plan = planSplit(structure);
   const part = plan.parts[0];
-
-  it('leaves the anchors of infinite lines out of the bounds', () => {
-    expect([...part.box!]).toEqual([0, 0, 0, 4, 5, 0]);
-  });
 
   it('cuts out single bodies', () => {
     const bodies = plan.bodies(part);

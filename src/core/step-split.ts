@@ -272,7 +272,7 @@ export interface SplitPart extends PartFile {
   /** PRODUCT_DEFINITION id */
   def: number;
   name: string;
-  /** bounds of the part's points in its own coordinates, mm: [minX, minY, minZ, maxX, maxY, maxZ] */
+  /** bounds of the part's vertices in its own coordinates, mm: [minX, minY, minZ, maxX, maxY, maxZ]; null without any */
   box: Float64Array | null;
   /** number of occurrences in the assembly */
   uses: number;
@@ -357,8 +357,11 @@ class PartCutter {
   /** STYLED_ITEM -> presentation representations listing it */
   private readonly listedIn = new Map<number, number[]>();
   private readonly pointType: number;
-  /** points that only anchor an infinite LINE: they may lie hundreds of metres away from the part */
-  private readonly anchor: Uint8Array;
+  /**
+   * Points of B-rep vertices and of the loops of faceted solids, the only ones sure to lie on the part: the origins
+   * of planes, cylinders and lines can be metres away from it, and control points lie beyond the trimmed faces.
+   */
+  private readonly corner: Uint8Array;
 
   constructor(structure: StepStructure, units: Units) {
     this.structure = structure;
@@ -367,16 +370,16 @@ class PartCutter {
     this.visited = new Uint8Array(ix.count);
     const code = (t: string) => ix.typeNames.indexOf(t);
     this.pointType = code('CARTESIAN_POINT');
-    this.anchor = new Uint8Array(ix.count);
+    this.corner = new Uint8Array(ix.count);
+    const owners = new Set([code('VERTEX_POINT'), code('POLY_LOOP')]);
     const refs: number[] = [];
-    for (const [type, mark] of [['LINE', 1], ['VERTEX_POINT', 0]] as const) {
-      const c = code(type);
-      for (let k = 0; c >= 0 && k < ix.count; k++) {
-        if (ix.typeOf[k] !== c) continue;
-        refs.length = 0;
-        entityRefs(ix, k, refs); // LINE ( name, point, vector ), VERTEX_POINT ( name, point )
-        const p = refs.length ? ix.find(refs[0]) : -1;
-        if (p >= 0) this.anchor[p] = mark;
+    for (let k = 0; k < ix.count; k++) {
+      if (!owners.has(ix.typeOf[k])) continue;
+      refs.length = 0;
+      entityRefs(ix, k, refs); // VERTEX_POINT ( name, point ), POLY_LOOP ( name, points )
+      for (const r of refs) {
+        const p = ix.find(r);
+        if (p >= 0) this.corner[p] = 1;
       }
     }
     const styled = code('STYLED_ITEM');
@@ -403,7 +406,7 @@ class PartCutter {
     const box = Float64Array.of(Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity);
     const p = [0, 0, 0];
     for (const k of file.entities) {
-      if (ix.typeOf[k] !== this.pointType || this.anchor[k] || !pointCoords(ix, k, p)) continue;
+      if (!this.corner[k] || ix.typeOf[k] !== this.pointType || !pointCoords(ix, k, p)) continue;
       for (let c = 0; c < 3; c++) {
         if (p[c] < box[c]) box[c] = p[c];
         if (p[c] > box[c + 3]) box[c + 3] = p[c];
@@ -733,7 +736,7 @@ export function planSplit(structure: StepStructure): SplitPlan {
   };
   const roots = structure.roots.map((r) => place(r, identity(), 0));
 
-  // the whole-file import meshes with 0.001 × the average size of the model's bounding box
+  // the whole-file import meshes with linearDeflection × the average size of the model's bounding box
   const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
   const grow = (n: PlacedNode) => {
     const pi = partOf.get(n.def);

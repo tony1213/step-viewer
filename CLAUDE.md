@@ -89,6 +89,9 @@ STEP_SAMPLE_LARGE=/path/big.STEP npm test   # part-by-part import of a file too 
   - Circles and arcs are detected from the resulting polylines; the measure tool snaps to them.
   - The same pass sets `MeshData.closed` (every edge shared by exactly two faces). Section caps and single-sided materials are used only for closed meshes.
   - `MAX_ARC_STEP` is derived from `MESH_PARAMS.angularDeflection` (`core/mesh-params.ts`). Changing the triangulation parameters therefore also changes circle detection, and the arc correction in `faceMetrics` that makes face areas and perimeters match SolidWorks.
+- **A coarse mesh shows up as lumpy shading.** The vertex normals come from the triangles, not from the surface.
+  - Lumpy freeform faces therefore call for a finer `linearDeflection`. A finer `angularDeflection` mostly adds triangles to small fillets, and smoothing normals across faces hardly helps.
+  - OpenCascade makes no edge segment shorter than about a tenth of the linear deflection. A far too coarse one therefore also turns small holes into hexagons, which are no longer detected as circles.
 - **The assembly tree is rebuilt from the STEP file.** occt-import-js flattens everything below the first assembly level.
   - `core/step-structure.ts` reads the product structure (NAUO links) and predicts the order in which OpenCascade emits meshes.
   - It checks that prediction against the mesh names and rebuilds the real tree.
@@ -117,7 +120,7 @@ OpenCascade's WASM heap is capped at 2 GB, and it needs roughly 35 MB of heap pe
     - Faces returned without triangles count as returned. They fail alone too, and isolating each one costs dozens of runs; a whole-file read leaves them out the same way.
   - **Slicing a solid:** a file with only some faces of a solid writes the solid as a `SHELL_BASED_SURFACE_MODEL` of the shells that keep faces. Left as a solid, OpenCascade can drop all of it, for example when only faces of a void are kept.
   - **Limits:** `MAX_RETRIES` caps the OpenCascade runs per part. Parts that still lack bodies or faces are listed in `stats.split.incomplete`.
-  - Points that only anchor a `LINE` are left out of the part bounds; they can lie hundreds of metres away and would ruin the deflection.
+  - The part bounds come from B-rep vertices only (`VERTEX_POINT`, and `POLY_LOOP` for faceted solids). Other points can lie far off the part (origins of planes and lines by metres or more, control points beyond the trimmed faces) and would make the deflection several times too coarse.
   - Each occurrence is then placed via NAUO → CDSR → representation relationship → `ITEM_DEFINED_TRANSFORMATION`, with unit conversion such as inches to mm.
 - **Files up to 60 MB (`WHOLE_MAX`)** are read whole instead if any occurrence's placement cannot be read, unless `?split=1` forced the split.
 - **A whole-file read that yields 0 triangles** is retried part by part, unless `?split=0`.
