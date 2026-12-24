@@ -316,6 +316,7 @@ export class MeasureTool {
   dispose(): void {
     this.clear();
     this.clearHover();
+    this.hoverLabel.removeFromParent();
     this.root.removeFromParent();
     this.root.traverse((o) => {
       if (o instanceof THREE.Points || o instanceof THREE.Line) {
@@ -441,6 +442,8 @@ export class MeasureTool {
   }
 
   private disposeItem(it: Item): void {
+    // three.js takes a label's element off the page only when the label itself is removed, not its group
+    it.label.removeFromParent();
     it.group.removeFromParent();
     for (const o of [it.line, it.perp, it.markers]) {
       o.geometry.dispose();
